@@ -104,8 +104,18 @@ Demo catalogue ready: 40 assets (39 active), 2 collections, 5 tags (0 created, 4
 
 | 环境 | 结果 |
 |---|---|
-| `uv run --no-sync python -m pytest -q`（含 httpx） | **63 passed, 2 skipped**（skip：本地无 CLIP 模型、无 tesseract） |
-| 新建 venv + `pip install -r requirements.txt pytest`（无 httpx，等价 CI） | **60 passed, 5 skipped**（多 skip 的 3 条是 `importorskip("httpx")` 的 L3 用例） |
+| `uv run --no-sync python -m pytest -q`（含 httpx） | **68 passed, 2 skipped**（skip：本地无 CLIP 模型、无 tesseract） |
+| 新建 venv + `pip install -r requirements.txt pytest`（无 httpx，等价 CI） | **65 passed, 5 skipped**（多 skip 的 3 条是 `importorskip("httpx")` 的 L3 用例） |
+
+题面点名的 5 类测试覆盖位置：
+
+| 类别 | 用例 |
+|---|---|
+| 组合筛选 | `tests/test_filters.py` |
+| 多页结果 | `tests/test_filters.py`（分页合并 == 不分页） |
+| 相同创建时间 | `test_same_second_rows_stitch_across_pages` |
+| 导出一致性 | `tests/test_api.py` |
+| 修改后的查询结果 | `tests/test_consistency.py`（改标题/描述、加标签、删标签后，查询与导出同步） |
 
 手工验收 6 步全部通过。本机用 Chromium 驱动一次性脚本执行（脚本不入库，见 §4）：
 
@@ -155,7 +165,7 @@ empty state                            : 0 结果时只有「No assets match the
 - `status` 参数仍可由客户端指定（既有契约），导出端点则强制 `active`。
 - 语义搜索入口已从 UI 移除，后端保留但不适配筛选条件。
 - 导出无进度条、无断点续传、不落盘；不做跨请求快照。
-- 本轮（T07–T11 与附带修复，共 11 个 commit）已推送至 `origin/feature/composite-filter-export`；T01–T06 此前已在该分支上。`origin/main` 未合并（按题面由需求方决定）。核对命令：`git rev-list --count origin/feature/composite-filter-export..HEAD`（应为 0）。
+- 本轮（T07–T11 与附带修复，共 12 个 commit）已推送至 `origin/feature/composite-filter-export`；T01–T06 此前已在该分支上。`origin/main` 未合并（按题面由需求方决定）。核对命令：`git rev-list --count origin/feature/composite-filter-export..HEAD`（应为 0）。
 - 第 2 轮定下的 7–11 项未修，见 §6。
 
 ---
