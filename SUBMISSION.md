@@ -117,9 +117,13 @@ empty state                            : 0 结果时只有「No assets match the
 
 **导出复用而非复制。** 流式生成器 + `csv.writer`，BOM 与表头同块输出；多标签 `|` 连接并按名称排序（同一素材多次导出字节一致）；零结果仍出表头；审计失败只降级、不影响下载。路由声明在 `/api/assets/{uuid}` 之前。
 
-**前端零构建、零新依赖。** 多标签用重复查询参数（标签名可能含逗号）；`api()` 统一持有 AbortController（key=`library`），新请求 abort 旧请求，`AbortError` 静默；失败只提示、不清空已有结果；导出用点击瞬间的条件快照。
+**前端零构建、零新依赖。** 多标签用重复查询参数（标签名可能含逗号）；`api()` 统一持有 AbortController（key=`library`），新请求 abort 旧请求，`AbortError` 静默；失败只提示、不清空已有结果。
 
-**标签 UI 的互斥选择。** 同一标签既"必须包含"又"必须排除"必然为 0 条，所以 UI 里 `+`/`−` 会把标签在两侧之间移动，而不是叠加出空结果。接口层仍严格按规格返回 `total=0`（有测试钉住）。
+**导出跟的是"页面上正在显示的那一页"。** 导出快照取自最近一次**成功渲染**的条件（`renderedConditions`），而不是 `state` 的最新值。正常情况下两者相同；只有当最近一次请求失败时它们会分叉——此时页面（结果、chips、总数）仍停留在旧条件，导出也必须停在同一处，否则文件行数会与页面显示的总数对不上。失败提示因此写明"The list still shows your previous conditions."
+
+**标签 UI 的互斥选择。** 同一标签既"必须包含"又"必须排除"必然为 0 条，所以侧栏 `+`/`−` **与手动输入框**共用同一套逻辑：加入一侧时从另一侧移除，而不是叠加出空结果。接口层仍严格按规格返回 `total=0`（有测试钉住）。
+
+**标签输入框在词表不可用时禁用。** 输入框用 `/api/tags` 的完整词表校验（facets 只有 top 25）。该请求失败时输入框禁用并说明原因，而不是对真实存在的标签误报"不存在"；之后任意一次成功的列表请求会重试，成功即恢复。
 
 **demo 独立于 seed。** `seed.py` 是一条通用漂亮的样例库，题面场景需要刻意构造边界（同秒跨页、inactive、标签矛盾、含逗号/引号/换行的字段、中文标签），塞进 seed 会污染它；`demo` 自建 admin 与集合、以 filename 判重、`created_at` 用确定性常量入库后回写。
 
@@ -130,10 +134,11 @@ empty state                            : 0 结果时只有「No assets match the
 ## 4. 限制与未完成项
 
 - **前端没有自动化测试**（T08–T10 的规定如此，项目零构建、无测试框架）。本轮的验证方式是两份一次性脚本：jsdom 驱动的逻辑检查、Chromium（playwright-core）驱动的 6 步验收。二者都只在本机运行、不入库，因此 PR 的 CI 不覆盖前端。
+- **导出在浏览器端整份缓冲**：后端是 chunked 流式输出，但前端用 `await res.blob()` 一次读完再触发下载，大导出时内存峰值等于整份 CSV 的体积（无进度条、无断点续传）。
 - `status` 参数仍可由客户端指定（既有契约），导出端点则强制 `active`。
 - 语义搜索入口已从 UI 移除，后端保留但不适配筛选条件。
 - 导出无进度条、无断点续传、不落盘；不做跨请求快照。
-- 本轮（T07–T11 与附带修复，共 7 个 commit）提交在本地 `feature/composite-filter-export` 分支，尚未 push；T01–T06 已在 `origin/feature/composite-filter-export` 上。`origin/main` 未合并（按题面由需求方决定）。
+- 本轮（T07–T11 与附带修复，共 10 个 commit）提交在本地 `feature/composite-filter-export` 分支，尚未 push；T01–T06 已在 `origin/feature/composite-filter-export` 上。`origin/main` 未合并（按题面由需求方决定）。核对命令：`git rev-list --count origin/feature/composite-filter-export..HEAD`。
 - 第 2 轮定下的 7–11 项未修，见 §6。
 
 ---
@@ -179,3 +184,5 @@ df.columns = [c.lstrip("\ufeff") for c in df.columns]
 8. 列表页第 2 页之后的空页不可达：结果集缩小（改标签、删素材）时会自动落到最后一页，而不是停在越界页。
 9. 前端导出文件名取自服务端 `Content-Disposition`；服务端不可达时提示"Export failed"，不重试。
 10. 浏览器验收脚本未入库，因此上述前端行为没有 CI 看护。
+11. 列表请求失败时，页面（结果、chips、总数）与导出都停在**上一组成功条件**上，不会自动重试；用户再改任一条件即重新查询。
+12. 手动标签输入框在 `/api/tags` 不可用期间禁用，只能用侧栏 `+`/`−`（它们只覆盖 facets 的 top 25）；词表恢复后自动解禁。
