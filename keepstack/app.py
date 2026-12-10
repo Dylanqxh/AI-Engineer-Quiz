@@ -6,16 +6,18 @@ single-page web client is served from the ``web/`` directory at the root.
 """
 from __future__ import annotations
 
+import csv
 import io
 import ipaddress
 import json
+from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
 from fastapi import (Body, Depends, FastAPI, File, Form, HTTPException, Query,
                      Request, UploadFile)
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
-                               PlainTextResponse, Response)
+                               PlainTextResponse, Response, StreamingResponse)
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__, ingest, search, standards, storage, thumbnails
@@ -195,6 +197,93 @@ def list_assets(
     return search.search(q=q, media_type=media_type, tag=tag, include_tags=include_tag,
                          exclude_tags=exclude_tag, collection_id=collection_id,
                          status=status, sort=sort, mode=mode, limit=limit, offset=offset)
+
+
+def _export_csv(rows, *, user: dict, ip: str) -> Iterator[str]:
+    """Encode prepared export rows as one RFC4180 CSV stream with a UTF-8 BOM.
+
+    ``csv.writer`` is the only thing allowed to compose a line: titles and
+    descriptions legitimately contain commas, quotes and newlines, and joining
+    them by hand is how exports get corrupted. Each record is drained out of the
+    buffer as soon as it is written, so the response really streams instead of
+    being assembled in memory.
+
+    The BOM is emitted ahead of the header because Excel has to be told the file
+    is UTF-8 or every Chinese character comes out as mojibake. It travels in the
+    same chunk as the header so a client can never see a stray byte-order mark
+    followed by nothing.
+
+    The row count only exists once the cursor is spent, so the audit entry is
+    written at the end rather than before the download starts. Auditing is a
+    side effect of a finished export, not a precondition for it: a failing
+    insert must not break a download that has already delivered every row.
+    """
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+
+    def flush() -> str:
+        text = buffer.getvalue()
+        buffer.seek(0)
+        buffer.truncate(0)
+        return text
+
+    writer.writerow(search.EXPORT_COLUMNS)
+    yield "\ufeff" + flush()
+
+    count = 0
+    for row in rows:
+        writer.writerow(row)
+        count += 1
+        yield flush()
+
+    try:
+        log("asset.export", user=user, detail=f"{count} rows", ip=ip)
+    except Exception:
+        # Deliberately swallowed: see the docstring. The export itself has
+        # already been delivered, and degrading to "no audit entry" is better
+        # than turning a successful download into an error.
+        pass
+
+
+# Registered ahead of /api/assets/{uuid} on purpose: Starlette matches routes in
+# registration order, so a later declaration would let "export" fall into the
+# detail handler and answer 404 instead of starting a download.
+@app.get("/api/assets/export")
+def export_assets(
+    request: Request,
+    q: str = "",
+    media_type: Optional[str] = None,
+    tag: Optional[str] = None,
+    include_tag: list[str] = Query(default=[]),
+    exclude_tag: list[str] = Query(default=[]),
+    collection_id: Optional[int] = None,
+    sort: str = "newest",
+    user: dict = Depends(require_user),
+):
+    """Download every asset matching the list filters, as CSV.
+
+    The conditions and the ORDER BY are the ones ``GET /api/assets`` uses, so
+    the file holds exactly what the pages add up to, in their order. It takes
+    neither ``limit`` nor ``offset`` — an export is the whole match set — and it
+    always filters on ``active``, so a client cannot widen it to retired assets
+    by passing ``status``.
+    """
+    # Outside the framework the repeated-parameter default stays a ``Query``
+    # object instead of the empty list FastAPI substitutes, and the route is
+    # meant to be callable directly (SPEC §5.2). Normalising here keeps a direct
+    # call honest rather than being the one path that silently loses its tags.
+    include_tags = include_tag if isinstance(include_tag, list) else []
+    exclude_tags = exclude_tag if isinstance(exclude_tag, list) else []
+
+    rows = search.export_all(q=q, media_type=media_type, tag=tag,
+                             include_tags=include_tags, exclude_tags=exclude_tags,
+                             collection_id=collection_id, status="active", sort=sort)
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    return StreamingResponse(
+        _export_csv(rows, user=user, ip=client_ip(request)),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="keepstack-export-{stamp}.csv"'},
+    )
 
 
 def _get_asset_or_404(uuid: str) -> dict:

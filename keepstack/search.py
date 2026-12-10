@@ -11,7 +11,7 @@ drill-down sidebar.
 """
 from __future__ import annotations
 
-from typing import Optional
+from typing import Iterator, Optional
 
 from . import ai
 from .db import get_conn
@@ -219,6 +219,84 @@ def search(
     }
 
 
+# The export is the flat CSV form of one asset per row, in this order. The list
+# endpoint's cards carry the same fields; the order is fixed here rather than
+# derived from the card so a column cannot move when a card field is renamed.
+EXPORT_COLUMNS = ("uuid", "title", "description", "filename", "media_type", "tags",
+                  "created_at")
+
+# Rows per fetch during an export. Big enough that the per-batch tag lookup is
+# amortised over a whole screen of results, small enough that a huge export
+# never materialises its result set in memory — which is the point of streaming.
+_EXPORT_CHUNK = 500
+
+
+def export_all(
+    *,
+    q: str = "",
+    media_type: Optional[str] = None,
+    tag: Optional[str] = None,
+    include_tags: Optional[list[str]] = None,
+    exclude_tags: Optional[list[str]] = None,
+    collection_id: Optional[int] = None,
+    status: str = "active",
+    sort: str = "newest",
+) -> Iterator[list[str]]:
+    """Yield one export row per matching asset, in list order, with no paging.
+
+    The conditions, the FROM clause and the ORDER BY all come from
+    ``build_query`` — the builder the list endpoint uses — so the file holds
+    exactly the rows the pages add up to, in exactly their order. The only
+    difference is the absence of LIMIT/OFFSET: "the export is not limited to
+    the current page" is then a property of the code rather than something two
+    call sites have to keep agreeing on.
+
+    Rows are fetched in batches so memory stays flat, and each batch resolves
+    its tags with one ``IN (...)`` statement instead of joining them into the
+    main query — the same reason ``_attach_tags`` does, plus rows would be
+    multiplied per tag. ``"|"`` joins the sorted names because a comma is the
+    CSV separator; sorting makes a repeated export of one asset byte-identical.
+
+    A required tag that is also forbidden admits no row, so the generator stops
+    before running the query at all, exactly like ``search()``.
+    """
+    include, exclude = _tag_filters(tag, include_tags, exclude_tags)
+    if set(include) & set(exclude):
+        return
+
+    spec = build_query(q=q, media_type=media_type, include_tags=include,
+                       exclude_tags=exclude, collection_id=collection_id,
+                       status=status, sort=sort)
+    where_sql = " AND ".join(spec["where"])
+    conn = get_conn()
+    cursor = conn.execute(
+        f"""SELECT a.id, a.uuid, a.title, a.description, a.filename, a.media_type,
+                   a.created_at
+            FROM {spec['from']} WHERE {where_sql} ORDER BY {spec['order']}""",
+        spec["params"],
+    )
+    try:
+        while True:
+            batch = cursor.fetchmany(_EXPORT_CHUNK)
+            if not batch:
+                return
+            tags_by_asset = _tag_names([row["id"] for row in batch], conn)
+            for row in batch:
+                yield [
+                    row["uuid"],
+                    row["title"] or "",
+                    row["description"] or "",
+                    row["filename"],
+                    row["media_type"] or "",
+                    "|".join(tags_by_asset.get(row["id"], [])),
+                    row["created_at"],
+                ]
+    finally:
+        # A client that hangs up mid-download leaves the cursor open; closing it
+        # here also releases the read transaction that WAL would otherwise hold.
+        cursor.close()
+
+
 def _semantic_search(q, media_type, status, limit, offset) -> dict:
     conn = get_conn()
     qvec = ai.embed(q)
@@ -283,6 +361,29 @@ def _facets(status: str) -> dict:
     }
 
 
+def _tag_names(asset_ids: list[int], conn) -> dict[int, list[str]]:
+    """Resolve the tag names of many assets with one statement.
+
+    Names come back ordered by name, which is what makes a card's (and an
+    export row's) tag list stable across identical requests. ``asset_tags`` is
+    keyed by (asset_id, tag_id) and ``tags.name`` is UNIQUE, so a name cannot
+    repeat within one asset. An asset with no tags simply has no row and is
+    absent from the mapping.
+    """
+    if not asset_ids:
+        return {}
+    placeholders = ", ".join("?" for _ in asset_ids)
+    rows = conn.execute(
+        f"""SELECT at.asset_id, t.name FROM asset_tags at JOIN tags t ON t.id = at.tag_id
+            WHERE at.asset_id IN ({placeholders}) ORDER BY t.name""",
+        asset_ids,
+    ).fetchall()
+    by_asset: dict[int, list[str]] = {}
+    for row in rows:
+        by_asset.setdefault(row["asset_id"], []).append(row["name"])
+    return by_asset
+
+
 def _attach_tags(items: list[dict], conn) -> list[dict]:
     """Give each card in one page its tag names, with one query for the page.
 
@@ -291,26 +392,11 @@ def _attach_tags(items: list[dict], conn) -> list[dict]:
     ``total`` and the number of rows a page holds. Instead the ids of the rows
     that were actually returned are collected first and resolved in a single
     ``IN (...)`` lookup, so the cost is one statement per page rather than one
-    per row.
-
-    Names come back already ordered by the database, which is what makes a
-    card's tag list stable across identical requests. ``asset_tags`` is
-    keyed by (asset_id, tag_id) and ``tags.name`` is UNIQUE, so a name cannot
-    repeat within one asset. A row with no tags simply has no result rows and
-    keeps the empty list, not a missing key.
+    per row. A row with no tags keeps the empty list, not a missing key.
     """
     if not items:
         return items
-    ids = [item["id"] for item in items]
-    placeholders = ", ".join("?" for _ in ids)
-    rows = conn.execute(
-        f"""SELECT at.asset_id, t.name FROM asset_tags at JOIN tags t ON t.id = at.tag_id
-            WHERE at.asset_id IN ({placeholders}) ORDER BY t.name""",
-        ids,
-    ).fetchall()
-    by_asset: dict[int, list[str]] = {}
-    for row in rows:
-        by_asset.setdefault(row["asset_id"], []).append(row["name"])
+    by_asset = _tag_names([item["id"] for item in items], conn)
     for item in items:
         item["tags"] = by_asset.get(item["id"], [])
     return items
