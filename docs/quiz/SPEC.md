@@ -79,7 +79,7 @@ uv run --no-sync python -m pytest -q
 
 | # | 缺陷 | 证据 |
 |---|---|---|
-| 1 | `join` 拼在 `WHERE` 前，`params` 却按 `[status,q,media,tag,collection]` 传 → 占位符与值错位 | 复刻拼装后 `tag=approved` 返回 0 行（期望 1 行） |
+| 1 | `join` 拼在 `WHERE` 前，`params` 却按 `[status,q,media,tag,collection]` 传 → 占位符与值错位 | 复刻拼装后 `tag=approved` 单独查询返回 0 行（期望 1 行）；`collection_id` 单独查询同样为 0 行，只有纯关键词查询正确 |
 | 2 | 纯符号关键词 → `_fts_query` 返回 `""` → `MATCH ''` 抛 `OperationalError` → 500 | sqlite 实测报 `fts5: syntax error near ""` |
 | 3 | `q` 非空时 `order` 被 `bm25()` 覆盖，`sort` 失效 | `search.py:71` |
 | 4 | `ORDER BY created_at` 无 tie-break，同秒数据跨页重复/遗漏 | `search.py:20-24, 79` |
