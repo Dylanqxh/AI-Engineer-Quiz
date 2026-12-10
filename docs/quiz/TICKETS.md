@@ -81,23 +81,24 @@ SPEC §2.1、§2.2、§5.2；风险 R16（环境未就绪）、R1（CI 无 httpx
 
 Ticket 02：查询构造层重构（修参数错位）
 **目标**
-把"条件 → SQL 片段 → 参数"收敛到单一函数成对生成，过滤一律改用子查询，修掉带标签/集合条件时参数绑定错位的缺陷（单标签、单集合与组合条件同样受影响）；对外接口参数保持不变。
+把"条件 → SQL 片段 → 参数"收敛到单一函数成对生成，标签与集合过滤改用子查询，修掉带标签/集合条件时参数绑定错位的缺陷（单标签、单集合与组合条件同样受影响）；对外接口参数保持不变。
 **背景**
 SPEC §4.1、缺陷 A（实测：`tag=approved` 单独查询、`tag=approved` + `q=harbor`、`collection_id` 单独查询均返回 0 行；只有纯关键词查询正确）、风险 R3/R4。
 **修改范围**
 `keepstack/search.py`（`search()` 内部重构）；`keepstack/db.py`（追加 `asset_tags(tag_id, asset_id)` 复合索引）；`app.py` 不变。
 **任务**
-- 新增 `build_query(...)`，返回 `{where, params, order}`，片段与参数在同一处成对追加。
-- 关键词、媒体类型、单标签、集合筛选全部改为 `EXISTS` 子查询，不再用 JOIN 承载过滤。
-- `COUNT(*)` 与分页 `SELECT` 共用同一份 `where/params`。
+- 新增 `build_query(...)`，返回 `{from, where, params, order}`，FROM 选择、片段与参数在同一处成对追加。
+- 标签、集合、媒体类型筛选改为 `EXISTS` 子查询，不再用 JOIN 承载过滤。
+- 关键词**保留** `JOIN asset_fts`（`bm25()` 只能在 MATCH 生效的查询里求值；FTS 虚表每素材恰好一行，不会放大行数），`MATCH` 谓词与参数仍在同一处追加，只绑定一次。
+- `COUNT(*)` 与分页 `SELECT` 共用同一份 `from/where/params`。
 - 在 `db.py` 的 `SCHEMA` 里追加 `CREATE INDEX IF NOT EXISTS ... ON asset_tags(tag_id, asset_id)`。
 **验收标准**
 - 带标签/集合的查询返回集合与预期一致：`tag` 单独、`collection_id` 单独、`tag` + `q`、`tag` + `collection_id`、`tag` + `q` + `collection_id` 五种形态（这是本 ticket 允许的行为变化：从 0 行变为正确结果）。
-- 纯关键词、无条件的查询结果与改前逐条一致（这两类原本正确，不得回归）。
+- 纯关键词、无条件的查询结果与改前逐条一致（这两类原本正确，不得回归），关键词路径的查询计划与耗时不得回退（见 DECISIONS §5 T02 记录）。
 - `total` 等于不分页时的结果条数。
 - 索引可通过重复执行 `init_db()` 幂等创建。
 **测试要求**
-新增 `tests/test_filters.py` 首批用例：① 仅 tag；② tag + 关键词；③ tag + 集合；④ tag + 关键词 + 集合精确命中集合；⑤ 不存在的标签 → `total=0`；⑥ `inactive` 素材不出现。断言只看返回的 uuid 集合与 `total`，不查 SQL。①–④ 在改前均为 0 行，用例应断言修复后的预期集合，不能写成"与改前一致"。
+新增 `tests/test_filters.py` 首批用例：① 仅 tag；② tag + 关键词；③ tag + 集合；④ tag + 关键词 + 集合精确命中集合；⑤ 不存在的标签 → `total=0`；⑥ `inactive` 素材不出现；⑦ 关键词 bm25 相关性顺序；⑧ 关键词 + `limit/offset` 分页；⑨ `media_type` 过滤；⑩ 纯符号关键词的现状（`xfail`，留给 T03）。断言只看返回的 uuid 集合、顺序与 `total`，不查 SQL。①–④ 在改前均为 0 行，用例应断言修复后的预期集合，不能写成"与改前一致"。
 **依赖**
 Ticket 01。
 **不包含**

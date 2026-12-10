@@ -152,3 +152,13 @@ search(q="harbor", tag="approved") -> total=0
   这条清理设计有一个必须写明的约束：**不要从 session 级夹具里调用 `make_asset` / `make_collection`**。工厂产出的行由 function 级夹具记账，在 session setup 阶段造的数据会被算在"第一个恰好运行的用例"名下，并在该用例结束时删掉，后续用例复用 session 夹具时会拿到已不存在的行。需要跨用例的边界数据（T03 同秒素材、T07 demo 场景）必须在用例内部现造。该约束已写进 `tests/conftest.py` 的模块 docstring。
 
   另外，临时数据目录由 session 收尾的 `_reclaim_data_dir` 在 `shutil.rmtree` 中回收（先关闭主线程连接，否则 Windows 上删除打开中的 `keepstack.db` 会失败）。不加这一步，每次 `pytest` 都会在系统临时目录留下一个约 300 KB 的 `keepstack-test-*` 树。
+
+- **2026-12-10 修订（T02 关键词不再改子查询）**：T02 原任务写"关键词、媒体类型、单标签、集合筛选全部改为 `EXISTS` 子查询"。实现时按此做过一版，代码审查发现**关键词路径性能回退**：去掉 `JOIN asset_fts` 后 `bm25()` 只能在相关子查询里取回，驱动表从 FTS 变成 `assets`，每个资产要跑两次 `MATCH`。同库同查询、2 万条资产实测：`q=harbor`（20 条命中）0.2 ms → 2451 ms，宽泛关键词（19980 条命中）39 ms → 56 s，约 6000 倍。
+
+  结论：**关键词保留 `JOIN asset_fts`**，`MATCH` 谓词与参数仍与片段同块追加（错位问题的根因是 JOIN 片段与参数列表分离，不是 JOIN 本身）；标签、集合、媒体类型仍为 `EXISTS`。代价是 `QuerySpec` 多一个 `from` 字段，收益是 `COUNT(*)` 与分页共用同一份 `from/where/params`、单进程内只有一份 `params`（T06 导出直接复用，绑定顺序不含额外的 rank 参数）。修复后同机实测回到 0.08 ms（COUNT）/ 0.21 ms（分页）；`search()` 余下的约 10 ms 是 `_facets` 的全库聚合，属既有行为、不在本 ticket 范围。
+
+- **2026-12-10 T02 实现记录（索引当前无人使用）**：TICKETS/SPEC 要求追加 `asset_tags(tag_id, asset_id)` 索引。`EXPLAIN QUERY PLAN` 实测：单标签过滤与 `_facets` 都是**以 asset_id 关联**，走主键 `(asset_id, tag_id)` 的自动索引，`idx_asset_tags_tag` 不会被选中。
+
+  两个收口方向：把标签过滤改成"从 tag 出发"（`a.id IN (SELECT asset_id FROM asset_tags WHERE tag_id = ...)`），或保留索引但写明用途。选后者，因为 SPEC 附录已锁定"每个标签一个 `EXISTS`/`NOT EXISTS`"，改成 `IN` 会同时推翻那条决定并让 T04 的排除条件另做一套；而 `(tag_id, asset_id)` 正是"素材带哪些标签"反向查询（多标签、按标签聚合 facet）需要的方向。索引保留、注释据实改写，本 ticket 不为它引入查询改动。
+
+- **2026-12-10 T02 实现记录（T03 的 500 被按住）**：`q="!!!"` 净化后为空串仍绑 `MATCH ''` → `OperationalError`，与改前一致。修复属 T03（"净化后为空视为无关键词"），本 ticket 刻意保留并在 `search.py` 注释、`test_filters.py` 的 `xfail(strict=True)` 用例里各留一处，T03 修好后该用例会以 XPASS 失败，提醒把它改成正式断言。

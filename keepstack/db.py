@@ -116,6 +116,13 @@ CREATE TABLE IF NOT EXISTS asset_tags (
     FOREIGN KEY (asset_id) REFERENCES assets (id) ON DELETE CASCADE,
     FOREIGN KEY (tag_id)   REFERENCES tags (id)   ON DELETE CASCADE
 );
+-- The primary key is (asset_id, tag_id), which answers "tags of this asset".
+-- The reverse question — "assets carrying tag X" — needs tag_id first; that is
+-- the direction multi-tag filtering and any tag-driven facet count take. Note
+-- that today's single-tag filter is asset-driven (a correlated EXISTS) and
+-- resolves through the primary key, so this index is provisioned for the
+-- tag-first paths rather than for the current query.
+CREATE INDEX IF NOT EXISTS idx_asset_tags_tag ON asset_tags (tag_id, asset_id);
 
 CREATE TABLE IF NOT EXISTS collections (
     id          INTEGER PRIMARY KEY,

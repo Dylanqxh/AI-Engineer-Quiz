@@ -23,11 +23,77 @@ SORTS = {
     "largest": "a.size DESC",
 }
 
+# bm25() is only evaluated where the FTS5 MATCH applies, so a keyword query has
+# to keep asset_fts in FROM. That is safe: the virtual table holds exactly one
+# row per asset (rowid = assets.id), so it can never multiply rows the way a
+# tags or collections join would.
+_FTS_CLAUSE = "assets a JOIN asset_fts ON asset_fts.rowid = a.id"
+_PLAIN_CLAUSE = "assets a"
+
 
 def _fts_query(q: str) -> str:
     """Turn user text into a safe FTS5 prefix query."""
     terms = [t for t in "".join(c if c.isalnum() or c.isspace() else " " for c in q).split() if t]
     return " ".join(f'"{t}"*' for t in terms)
+
+
+def build_query(
+    *,
+    q: str = "",
+    media_type: Optional[str] = None,
+    tag: Optional[str] = None,
+    collection_id: Optional[int] = None,
+    status: str = "active",
+    sort: str = "newest",
+) -> dict:
+    """Turn filter conditions into SQL fragments together with their values.
+
+    Fragments and bind values are appended in the same block, and the FROM
+    clause is chosen in the same block too, so a condition can never pick up
+    another condition's value — the defect this replaced kept a JOIN fragment
+    list and a fixed parameter list apart, which shifted every placeholder that
+    followed a tag or collection condition.
+
+    Tag and collection filters are EXISTS predicates rather than joins: they
+    live entirely inside the fragment that owns their placeholder, and they
+    cannot add rows to the outer query whatever they match.
+
+    Returns ``{"from": str, "where": [str], "params": [Any], "order": str}``.
+    One ``params`` list binds ``from``+``where`` and is reused, unchanged and in
+    the same order, by both COUNT(*) and the paged SELECT.
+    """
+    from_ = _PLAIN_CLAUSE
+    where: list[str] = []
+    params: list = []
+
+    where.append("a.status = ?")
+    params.append(status)
+
+    # Verbatim carried over from the previous implementation: a keyword that
+    # sanitises down to nothing (e.g. "!!!") is still bound as MATCH ''. Making
+    # that a non-filter is a separate ticket.
+    has_keyword = bool(q.strip())
+    keyword = _fts_query(q) if has_keyword else ""
+    if has_keyword:
+        from_ = _FTS_CLAUSE
+        where.append("asset_fts MATCH ?")
+        params.append(keyword)
+    if media_type:
+        where.append("a.media_type = ?")
+        params.append(media_type)
+    if tag:
+        where.append("EXISTS (SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id "
+                     "WHERE at.asset_id = a.id AND t.name = ?)")
+        params.append(tag.lower())
+    if collection_id:
+        where.append("EXISTS (SELECT 1 FROM collection_assets ca "
+                     "WHERE ca.asset_id = a.id AND ca.collection_id = ?)")
+        params.append(collection_id)
+
+    # Only whitelisted fragments reach ORDER BY, so this is not an injection point.
+    order = "bm25(asset_fts)" if has_keyword else SORTS.get(sort, SORTS["newest"])
+
+    return {"from": from_, "where": where, "params": params, "order": order}
 
 
 def search(
@@ -48,36 +114,20 @@ def search(
     if mode == "semantic" and q.strip():
         return _semantic_search(q, media_type, status, limit, offset)
 
-    where = ["a.status = ?"]
-    params: list = [status]
-    join = ""
+    spec = build_query(q=q, media_type=media_type, tag=tag, collection_id=collection_id,
+                       status=status, sort=sort)
+    where_sql = " AND ".join(spec["where"])
 
-    if q.strip():
-        join += " JOIN asset_fts f ON f.rowid = a.id"
-        where.append("asset_fts MATCH ?")
-        params.append(_fts_query(q))
-    if media_type:
-        where.append("a.media_type = ?")
-        params.append(media_type)
-    if tag:
-        join += (" JOIN asset_tags at ON at.asset_id = a.id"
-                 " JOIN tags t ON t.id = at.tag_id AND t.name = ?")
-        params.append(tag.lower())
-    if collection_id:
-        join += " JOIN collection_assets ca ON ca.asset_id = a.id AND ca.collection_id = ?"
-        params.append(collection_id)
-
-    where_sql = " AND ".join(where)
-    order = "bm25(asset_fts)" if q.strip() else SORTS.get(sort, SORTS["newest"])
-
+    # COUNT(*) and the page share the same FROM/where/params, so total always
+    # describes the same result set the page was sliced from.
     total = conn.execute(
-        f"SELECT COUNT(*) AS c FROM assets a{join} WHERE {where_sql}", params
+        f"SELECT COUNT(*) AS c FROM {spec['from']} WHERE {where_sql}", spec["params"]
     ).fetchone()["c"]
 
     rows = conn.execute(
-        f"""SELECT a.* FROM assets a{join} WHERE {where_sql}
-            ORDER BY {order} LIMIT ? OFFSET ?""",
-        [*params, limit, offset],
+        f"""SELECT a.* FROM {spec['from']} WHERE {where_sql}
+            ORDER BY {spec['order']} LIMIT ? OFFSET ?""",
+        [*spec["params"], limit, offset],
     ).fetchall()
 
     return {

@@ -153,19 +153,20 @@ uv run --no-sync python -m pytest -q
 
 ```
 QuerySpec = {
-  where:  [str, ...],       # 依次追加，不使用 JOIN 承载过滤
-  params: [Any, ...],       # 与 where 严格同序生成
+  from:   str,              # "assets a" 或 "assets a JOIN asset_fts ..."
+  where:  [str, ...],       # 依次追加，import 条件与参数同块生成
+  params: [Any, ...],       # 与 from/where 的占位符严格同序生成
   order:  str,              # 白名单取值 + id tie-break
 }
 build_query(q, media_type, include_tags, exclude_tags, collection_id, status, sort) -> QuerySpec
 ```
 
-- 过滤一律用子查询，**不再用 JOIN 承载筛选**（避免笛卡尔导致 `total` 失真）：
-  - 关键词：`EXISTS (SELECT 1 FROM asset_fts f WHERE f.rowid = a.id AND asset_fts MATCH ?)`
+- 标签与集合用子查询，**不用 JOIN 承载筛选**（关联条件在片段内部，不会给外层加行）：
   - 包含：每个标签一个 `EXISTS (SELECT 1 FROM asset_tags at JOIN tags t ON t.id=at.tag_id WHERE at.asset_id=a.id AND t.name=?)`
   - 排除：每个标签一个 `NOT EXISTS (...)`（同上）
   - 集合：`EXISTS (SELECT 1 FROM collection_assets ca WHERE ca.asset_id=a.id AND ca.collection_id=?)`
   - 状态：`a.status = ?`，值固定 `active`
+  - 关键词：**保留** `JOIN asset_fts ON asset_fts.rowid = a.id` + `asset_fts MATCH ?`。`bm25()` 只能在 MATCH 生效的查询里求值；FTS 虚表每素材恰好一行，不放大行数。若改成 `EXISTS` 子查询再用相关子查询取 rank，驱动表会从 FTS 变成 `assets`，关键词查询退化为全库扫描（2 万条实测 0.2 ms → 1227 ms，见 DECISIONS §5）。代价是 `QuerySpec` 需要携带 `from`。
 - **短路**：`include_tags ∩ exclude_tags ≠ ∅` 时直接返回 `{total:0, items:[]}`，不查库（题面要求"返回空结果"）。
 - 标签名归一：`strip().lower()` 后**去重**（题面"重复标签不影响结果"）。
 - 关键词净化：沿用 `_fts_query()` 的字符过滤规则；**净化后为空串则视为"无关键词"**（与空白输入等价），不再拼 `MATCH ""`。
