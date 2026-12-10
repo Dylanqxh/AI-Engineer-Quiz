@@ -8,7 +8,7 @@ const PAGE_SIZE = 12;
 
 const state = {
   token: localStorage.getItem("keepstack_token"), user: null,
-  q: "", mode: "keyword", media: null, collection: null,
+  q: "", media: null, collection: null,
   includeTags: [], excludeTags: [],   // tag names, already appended as repeated params
   sort: "newest", page: 1, total: 0,
 };
@@ -94,12 +94,16 @@ $("#search").addEventListener("input", (e) => {
   clearTimeout(searchTimer);
   searchTimer = setTimeout(applyConditions, 250);
 });
-$("#search-mode").addEventListener("change", (e) => { state.mode = e.target.value; applyConditions(); });
 $("#sort").addEventListener("change", (e) => { state.sort = e.target.value; applyConditions(); });
 $("#collection-filter").addEventListener("change", (e) => {
   state.collection = e.target.value || null;
   applyConditions();
 });
+$("#page-prev").addEventListener("click", () => {
+  if (state.page > 1) { state.page -= 1; loadLibrary(); }
+});
+$("#page-next").addEventListener("click", () => { state.page += 1; loadLibrary(); });
+$("#btn-export").addEventListener("click", exportCsv);
 
 // Any condition change starts over at page one: page 4 of the previous result
 // set says nothing about the new one.
@@ -193,16 +197,22 @@ $("#tag-input").addEventListener("keydown", (e) => {
   applyConditions();
 });
 
-function libraryParams(snapshot) {
-  const p = new URLSearchParams({
-    q: snapshot.q, sort: snapshot.sort, mode: snapshot.mode,
-    limit: String(PAGE_SIZE), offset: String((snapshot.page - 1) * PAGE_SIZE),
-  });
+// The conditions, as they go on the wire. The list and the export share this
+// so "the file holds what the page shows" is one function, not two.
+function conditionParams(snapshot) {
+  const p = new URLSearchParams({ q: snapshot.q, sort: snapshot.sort });
   if (snapshot.media) p.set("media_type", snapshot.media);
   if (snapshot.collection) p.set("collection_id", snapshot.collection);
   // Repeated parameters rather than a separator: a tag name may contain a comma.
   snapshot.includeTags.forEach(name => p.append("include_tag", name));
   snapshot.excludeTags.forEach(name => p.append("exclude_tag", name));
+  return p;
+}
+
+function libraryParams(snapshot) {
+  const p = conditionParams(snapshot);
+  p.set("limit", String(PAGE_SIZE));
+  p.set("offset", String((snapshot.page - 1) * PAGE_SIZE));
   return p.toString();
 }
 
@@ -210,10 +220,18 @@ async function loadLibrary() {
   $("#load-error").classList.add("hidden");
   try {
     const data = await api("/api/assets?" + libraryParams(state), { cancel: "library" });
+    const pages = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
+    // A page can fall out of range when the result set shrinks (a tag removed,
+    // an asset edited away). Land on the last real page instead of an empty one.
+    if (state.page > pages) {
+      state.page = pages;
+      return loadLibrary();
+    }
     state.total = data.total;
     renderFacets(data.facets);
     renderGrid(data.items, data.total);
     renderConditions();
+    renderPager(data.total);
   } catch (err) {
     // A cancelled request is not a failure — the newest one is still running.
     if (err.name === "AbortError") return;
@@ -224,8 +242,16 @@ async function loadLibrary() {
   }
 }
 
+function hasConditions() {
+  return !!(state.q || state.media || state.collection
+            || state.includeTags.length || state.excludeTags.length);
+}
+
 function renderGrid(items, total) {
   $("#result-title").textContent = state.q ? `Results (${total})` : `Library (${total})`;
+  $("#empty").textContent = hasConditions()
+    ? "No assets match these conditions."
+    : "No assets yet. Click Upload to get started.";
   $("#empty").classList.toggle("hidden", items.length > 0);
   $("#grid").innerHTML = items.map(a => `
     <div class="card" data-uuid="${a.uuid}">
@@ -236,6 +262,52 @@ function renderGrid(items, total) {
       </div>
     </div>`).join("");
   $$("#grid .card").forEach(c => c.addEventListener("click", () => openAsset(c.dataset.uuid)));
+}
+
+// Paging is only meaningful when something matched: zero results show the
+// empty state alone, never a "page 1 / 0" control.
+function renderPager(total) {
+  const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const pager = $("#pager");
+  pager.classList.toggle("hidden", total === 0);
+  if (total === 0) return;
+  $("#page-label").textContent = `Page ${state.page} / ${pages}`;
+  $("#page-total").textContent = `· ${total} assets`;
+  $("#page-prev").disabled = state.page <= 1;
+  $("#page-next").disabled = state.page >= pages;
+}
+
+async function exportCsv() {
+  // Snapshot the conditions when the button is pressed: the file must describe
+  // what the list showed then, even if a filter changes while it downloads.
+  const snapshot = {
+    q: state.q, media: state.media, collection: state.collection,
+    includeTags: [...state.includeTags], excludeTags: [...state.excludeTags],
+    sort: state.sort,
+  };
+  const button = $("#btn-export");
+  button.disabled = true;
+  try {
+    const res = await api("/api/assets/export?" + conditionParams(snapshot).toString());
+    const blob = await res.blob();
+    const disposition = res.headers.get("content-disposition") || "";
+    const match = /filename="?([^";]+)"?/.exec(disposition);
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = match ? match[1] : "keepstack-export.csv";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    toast("Export downloaded");
+  } catch (err) {
+    if (err.name === "AbortError") return;
+    // A failed download stays on the page with a message — never a dead end.
+    toast("Export failed", "err");
+  } finally {
+    button.disabled = false;
+  }
 }
 
 // Moves a tag between the include and exclude sides (or off both). Requiring

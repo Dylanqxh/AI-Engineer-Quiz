@@ -31,10 +31,6 @@
       </div>
       <div class="search-box">
         <input id="search" placeholder="Search assets, tags, metadata...">
-        <select id="search-mode" title="Search mode">
-          <option value="keyword">Keyword</option>
-          <option value="semantic">Semantic</option>
-        </select>
       </div>
       <div class="topbar-right">
         <button id="btn-upload" class="btn btn-primary">Upload</button>
@@ -81,6 +77,7 @@
           <div class="view-head">
             <h2 id="result-title">Library</h2>
             <div class="view-controls">
+              <button id="btn-export" class="btn">Export CSV</button>
               <select id="sort">
                 <option value="newest">Newest</option>
                 <option value="oldest">Oldest</option>
@@ -93,6 +90,12 @@
           <div id="grid" class="grid"></div>
           <div id="load-error" class="inline-error hidden"></div>
           <div id="empty" class="empty hidden">No assets yet. Click Upload to get started.</div>
+          <div id="pager" class="pager hidden">
+            <button id="page-prev" class="btn btn-ghost">Previous</button>
+            <span id="page-label" class="muted"></span>
+            <button id="page-next" class="btn btn-ghost">Next</button>
+            <span id="page-total" class="muted"></span>
+          </div>
         </div>
 
         <div id="view-collections" class="view hidden">
