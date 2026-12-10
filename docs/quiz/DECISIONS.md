@@ -1,0 +1,135 @@
+# 需求分析与决策记录
+
+本文件记录本题在动手实现之前的需求澄清过程：问了什么、为什么那样推荐、最终怎么定。
+目的是让评审能顺着决策链理解取舍，而不是只看结果。
+
+- 提问方式：按决策树逐轮推进，每轮只问前置条件已明确的问题；事实由实现者自查（读代码、读配置、跑验证），决策由需求方拍板。
+- 结论摘要见 [SPEC.md](SPEC.md) §附。
+
+---
+
+## 1. 事实核查（提问前已完成，不是猜测）
+
+读过的材料：`README.md`（题面）、`ARCHITECTURE.md`、`keepstack/` 全部 17 个模块、
+`web/`（`index.html` / `app.js` / `styles.css`）、`tests/test_core.py`、`pyproject.toml`、
+`requirements.txt`、`.github/workflows/ci.yml`、git 历史。
+
+关键事实：
+
+| 事实 | 依据 |
+|---|---|
+| 仓库干净，`main` 与 `origin/main` 同步于 `3aa137c`（收到题目的版本），作业分支尚未创建 | `git log` / `git status` |
+| 无 `data/`、无 `.venv`；本机 Python 3.13.14 + uv 0.13.5，fastapi/Pillow/pytest 均未安装 | `python -c "import fastapi"` |
+| `search.py` 只有单值 `tag` 参数，无包含/排除多标签入口 | `search.py:62-65` |
+| `q` 非空时 `order` 被 `bm25(asset_fts)` 覆盖，`sort` 失效 | `search.py:71` |
+| `ORDER BY created_at` 无 tie-break | `search.py:20-24, 79` |
+| `_card()` 不含 `description` / `tags` | `search.py:155-170` |
+| 全仓库无任何 CSV 导出代码 | `grep -ri csv` 仅命中 `metadata.py` 的扩展名白名单 |
+| 前端 `state` 全为单值，`loadLibrary()` 写死 `limit=120`，无分页/导出入口/竞态保护 | `web/app.js:4-5, 66-77` |
+| `_facets()` 返回全库统计，只取 top 25 标签 | `search.py:136-152` |
+| seed 生成 24 条素材 + 3 个集合，**无 harbor 素材、无 approved/campaign/internal 标签** | `seed.py:27-40, 88-101` |
+| CI 在 Python 3.10/3.12 上跑，只安装 `requirements.txt + pytest`，**没有 httpx** | `.github/workflows/ci.yml:13, 23` |
+| 现有测试只有 pipeline 层，无 API 级测试 | `tests/test_core.py` |
+
+### 1.1 实测出的缺陷（不是读出来的，是跑出来的）
+
+**缺陷 A：组合筛选的参数绑定错位（严重）**
+
+`search()` 把 `join` 拼在 `WHERE` 之前，但 `params` 按 `[status, q, media, tag, collection]` 顺序传入。
+最终 SQL 的占位符顺序却是 `tag → collection → status → q → media`。复刻该拼装后：
+
+```
+SQL   : SELECT a.id FROM assets a JOIN asset_fts f ON ... JOIN asset_tags at ... t.name = ?
+        WHERE a.status = ? AND asset_fts MATCH ?
+params: ['active', '"harbor"*', 'approved']
+rows  : []        # 期望 [1]
+```
+
+即 `t.name` 被绑成 `'active'`、`status` 被绑成 `"harbor"*`、`MATCH` 拿到 `"approved"`。
+**题面的核心场景（关键词 + 集合 + 多标签）在现有代码上跑不出正确结果。**
+
+**缺陷 B：纯符号关键词导致 500**
+
+`_fts_query("!!!")` 过滤后返回空串，`asset_fts MATCH ''` 抛
+`OperationalError: fts5: syntax error near ""`。题面点名要"合理处理特殊字符输入"。
+
+**缺陷 C：非法分页参数静默失效**
+
+`OFFSET -5` 被 SQLite 当作 0，返回第一页且状态码 200，既不报错也不纠正。
+
+---
+
+## 2. 决策树与逐轮决策
+
+### 第 1 轮：根节点（目标、档位、技术栈边界）
+
+| # | 问题 | 推荐 | 最终决定 | 理由要点 |
+|---|---|---|---|---|
+| Q1 | 本次目标是按 README 交这道题，还是用这套代码做别的事？ | 按 README 交付 | **按 README 交付** | 题面已写死范围、验收口径、交付物与评审维度；偏离会让后续取舍失去参照 |
+| Q2 | 投入档位：A 最小可用 / B 稳健工程 / C 超出题面？ | B | **B** | 题面点名要求稳定排序、非法参数、特殊字符、导出一致性，A 档会直接丢分；C 档会挤掉测试与文档，而评审权重在完成度与正确性 |
+| Q3 | 是否允许新增运行时依赖、前端构建、改 schema？ | 全部否，仅可加索引 | **零新增依赖、零构建、schema 不改（仅加索引）** | `ARCHITECTURE.md` 与 ADR-0001/0003 把"四依赖、零构建、单文件"写成项目身份；CSV 用标准库足够 |
+
+### 第 2 轮：数据与范围边界
+
+| # | 问题 | 推荐 | 最终决定 | 理由要点 |
+|---|---|---|---|---|
+| Q4 | 场景数据放哪：扩 seed / 独立幂等脚本 / 仅测试 fixture / 只写步骤？ | 独立幂等脚本 | **独立脚本 `python -m keepstack demo`，`seed.py` 不动** | 题面场景需刻意构造（同秒时间戳、跨页、含逗号引号换行的字段），不该污染通用 demo seed；且 `ingest_stream` 只能写"当前时间"，同秒数据必须在入库后 `UPDATE`，这类逻辑不适合塞进上游文件 |
+| Q5 | 语义搜索入口怎么处理？ | 从 UI 隐藏，后端保留 | **同推荐** | 题面允许隐藏；若保留入口，评审切过去会发现筛选条件被静默丢弃，比"没有入口"更像没做完 |
+| Q6 | "影响本题必须修"的边界划在哪？ | 6 修 / 5 记录 | **同推荐，7–11 只记录** | 题面把"范围外记录即可"写成明确条款，评审看的是判断边界的能力；收紧 `status` 会改变既有契约、改分词会违背"沿用现有分词" |
+
+**6 修**：参数绑定错位、`MATCH ""` 500、bm25 覆盖排序、无 tie-break、负 offset、`_card` 缺字段。
+**5 记录**：删标签不重建 embedding、facets 不联动、`status` 可任意指定、语义搜索忽略筛选、`_fts_query` 拆词行为。
+
+### 第 3 轮：查询契约
+
+| # | 问题 | 推荐 | 最终决定 | 理由要点 |
+|---|---|---|---|---|
+| Q7 | 标签参数形态：重复参数 / 逗号分隔 / JSON / POST body？ | 重复参数 + `tag` 兼容别名 | **同推荐** | 标签名可能含逗号；`URLSearchParams.append` 天然对应；导出端点可原样复用同一组参数，"一致性"成为结构性保证 |
+| Q8 | "必须包含全部标签"的 SQL：EXISTS / JOIN+GROUP BY / IN 子查询？ | EXISTS | **同推荐** | JOIN 会让 `COUNT(*)` 膨胀、`total` 失真；EXISTS 逐条叠加，天然支持任意包含+排除组合且不产生重复行 |
+| Q9 | 关键词下是否放弃 bm25？tie-break 用什么？既有 `name`/`largest` 留不留？ | 放弃 bm25；`id` 同向 tie-break；保留 | **同推荐** | 题面写死"有关键词时也遵守所选排序"；`id` 唯一单调且能让 ASC/DESC 互为镜像，便于断言"无重复无遗漏" |
+| Q10 | API 用 `limit/offset` 还是 `page/page_size`？越界报错还是夹紧？超界返回空页还是跳末页？ | 保留 `limit/offset`；夹紧返 200；返回空页 | **同推荐** | 改参数名破坏既有契约；越界属可恢复输入，报错会让 UI 多一套分支；返回空页保证"页码/总数/结果"三者自洽 |
+
+### 第 4 轮：导出契约
+
+| # | 问题 | 推荐 | 最终决定 | 理由要点 |
+|---|---|---|---|---|
+| Q11 | 导出端点形态：独立 GET / 同端点 `?format=csv` / POST？ | 独立 `GET /api/assets/export`，声明在 `{uuid}` 之前 | **同推荐** | Starlette 按注册顺序匹配，`/api/assets/{uuid}` 已在前，否则 `uuid="export"` 会 404；独立端点可独立测试、可 curl |
+| Q12 | 浏览器如何带 Bearer token 下载？ | `fetch` + `Blob` + `<a download>` | **同推荐** | 唯一既不动鉴权体系又能拿到状态码、从而"提示下载失败"的方案；token 放查询串会把凭证写进日志与历史 |
+| Q13 | 多标签分隔符与编码？ | `\|` 连接；UTF-8 带 BOM | **同推荐** | 逗号会与 CSV 分隔符冲突；分号在中文 Excel 无额外收益；BOM 是为了评审双击用 Excel 打开中文不乱码 |
+| Q14 | 字段顺序/时间格式/流式/零结果/审计/文件名 | 按题面顺序；ISO 原样；流式；出表头；写 `asset.export`；ASCII 文件名 | **同推荐** | 时间原样才能与列表逐字符比对；流式零成本且让"不受 limit 限制"在代码上一目了然；导出属数据外流，不记审计反而显得没读代码 |
+
+### 第 5 轮：前端与交付
+
+| # | 问题 | 推荐 | 最终决定 | 理由要点 |
+|---|---|---|---|---|
+| Q15 | 筛选区形态 / 清除语义 / 每页条数 | 侧栏 `+`/`−` + 手动输入补漏；单个 Clear all + 每项 `×`；12 条 | **同推荐** | facet 只返回 top 25，必须有输入框兜底；两个清除按钮会产生"清了一半"的困惑；12 条让 seed 的 24 条正好 2 页 |
+| Q16 | 竞态：AbortController / 请求序号 / 两者 | AbortController，统一封装；导出用条件快照 | **同推荐** | 能真正取消在途请求；`AbortError` 只需在 `api()` 里识别一次；导出用快照才不会自己破坏"导出与列表一致" |
+| Q17 | 分支名与 commit 粒度 | `feature/composite-filter-export`；约 7 个语义 commit，测试先行 | **同推荐** | 题面"Review 结合提交历史讨论关键决策"，历史本身是评分材料 |
+| Q18 | SUBMISSION.md 范围 / 是否改 README | 四段 + 多标签格式 + 已知问题；README 一字不改 | **同推荐** | README 是考卷；新增信息全收进 SUBMISSION.md，评审阅读路径最短 |
+
+---
+
+## 3. 决策树形状（摘要）
+
+```
+目标：按 README 交题 · 档位 B · 零新增依赖
+├── 数据：独立幂等 demo 脚本（seed 不动）
+├── 边界：6 修 / 5 记录
+├── 查询：include_tag/exclude_tag 重复参数 → EXISTS 子查询 → 放弃 bm25 + id tie-break → limit/offset 夹紧
+├── 导出：GET /api/assets/export（先于 {uuid} 注册）→ 共用 build_query → 流式 + BOM + `|` 连接
+├── 交互：侧栏 +/− + 输入框 → chips + Clear all → 每页 12 → AbortController
+└── 交付：feature/composite-filter-export · 7 个语义 commit · SUBMISSION.md · 不动 README
+```
+
+---
+
+## 4. 尚未拍板的实现细节
+
+见 [SPEC.md](SPEC.md) §8，共 4 项（空关键词语义、导出 `status`、标签输入框校验、demo 数据规模）。
+实现时若仍无明确指示，按 SPEC 中的默认取值执行，并在 SUBMISSION.md 的"取舍"一节注明。
+
+---
+
+## 5. 过程偏差记录
+
+- 原计划"docs 提交放在最后"，实际改为**先落文档再实现**：需求与决策在动手前成形，历史顺序与真实思考顺序一致，也更便于评审先读结论再看代码。
