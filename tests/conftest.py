@@ -22,11 +22,14 @@ schema and the admin user are already in place.
 """
 from __future__ import annotations
 
+import gc
 import io
 import os
 import shutil
 import tempfile
+import time
 import uuid
+import warnings
 from typing import Optional, Union
 
 # --- environment baseline (must precede any keepstack import) --------------
@@ -65,13 +68,29 @@ def _reclaim_data_dir(init_db):
     connection first — on Windows the open database file cannot be removed.
     ``keepstack.db`` has no public close helper and this ticket must not touch
     production code, hence the direct access to the thread-local.
+
+    A connection opened on another thread survives that close: the HTTP-layer
+    cases run the app inside ``TestClient``'s worker thread, whose connection is
+    only released once the thread itself is collected. So collect garbage, then
+    retry the removal a few times before giving up — and say so. Silently
+    swallowing the failure is how "one leaked directory per run" came back
+    unnoticed after this fixture was added to stop exactly that.
     """
     yield
     conn = getattr(_db._local, "conn", None)
     if conn is not None:
         conn.close()
         _db._local.conn = None
-    shutil.rmtree(_config.data_dir, ignore_errors=True)
+    gc.collect()
+    for _ in range(10):
+        shutil.rmtree(_config.data_dir, ignore_errors=True)
+        if not _config.data_dir.exists():
+            return
+        time.sleep(0.2)
+    warnings.warn(
+        f"test data directory was not removed (still locked): {_config.data_dir}",
+        stacklevel=2,
+    )
 
 
 @pytest.fixture(scope="session")

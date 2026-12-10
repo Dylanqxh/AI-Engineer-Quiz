@@ -164,15 +164,15 @@ def test_keyword_obeys_requested_sort_not_relevance(make_asset):
 def test_same_second_rows_stitch_across_pages(make_asset):
     """Rows with identical sort keys must not repeat or vanish between pages.
 
-    created_at only has second resolution and every fixture payload has the
-    same size, so ``newest``/``oldest``/``largest`` are all fully tied here and
-    ``name`` ties on the shared title prefix. Without an id tie-break SQLite is
-    free to return a different order per query, which shows up as a duplicated
-    or missing row once the pages are concatenated.
+    All three rows share the created_at, the title and the payload size, so
+    every whitelisted sort is a full tie on its primary key — ``name`` included,
+    which is why the titles are identical rather than merely prefixed. Without
+    an id tie-break SQLite is free to return a different order per query, which
+    shows up as a duplicated or missing row once the pages are concatenated.
     """
     token = uuid.uuid4().hex
     stamp = "2026-02-02T03:04:05Z"
-    created = [make_asset(title=f"Boundary asset {token} {i}", created_at=stamp) for i in range(3)]
+    created = [make_asset(title=f"Boundary asset {token}", created_at=stamp) for _ in range(3)]
 
     for sort in ("newest", "oldest", "name", "largest"):
         full = search.search(q=token, sort=sort)
@@ -260,6 +260,51 @@ def test_media_type_filter_combines_with_keyword(make_asset):
     assert videos["total"] == 1 and documents["total"] == 1
 
 
+def test_multi_condition_paging_matches_unpaged(make_asset, make_collection):
+    """Every condition at once, then sliced: the shape that broke before.
+
+    status, MATCH, media_type, the tag EXISTS and the collection EXISTS bind
+    five values ahead of LIMIT/OFFSET, and a query is only correct if that order
+    survives the page boundaries too. Five matching rows over three pages also
+    exercises an unpaged total against a partial last page.
+    """
+    token = uuid.uuid4().hex
+    word = uuid.uuid4().hex
+    tag = f"tag-multi-{token}"
+    collection = make_collection(f"Collection {token}")
+
+    created = [
+        make_asset(title=f"Harbor log {word} {i}", tags=[tag], collection=collection,
+                   filename=f"log-{token}-{i}.txt")
+        for i in range(5)
+    ]
+    # Each noise row fails exactly one condition, so a dropped or shifted
+    # placeholder shows up as a wrong row count rather than a silent difference.
+    make_asset(title=f"Harbor log {word} no-tag", collection=collection,
+               filename=f"plain-{token}.txt")
+    make_asset(title=f"Harbor log {word} no-collection", tags=[tag],
+               filename=f"loose-{token}.txt")
+    make_asset(title=f"Harbor log {word} video", tags=[tag], collection=collection,
+               filename=f"clip-{token}.mp4")
+
+    filters = dict(q=word, media_type="document", tag=tag, collection_id=collection["id"])
+    full = search.search(**filters)
+    assert full["total"] == 5
+    assert _uuids(full) == {a["uuid"] for a in created}
+
+    merged: list[str] = []
+    sizes: list[int] = []
+    for page in range(3):
+        paged = search.search(**filters, limit=2, offset=page * 2)
+        assert paged["total"] == 5, "total must describe the match set, not the page"
+        merged += _order(paged)
+        sizes.append(len(paged["items"]))
+
+    assert sizes == [2, 2, 1]
+    assert len(set(merged)) == 5, "a row repeated across pages"
+    assert merged == _order(full), "paged order disagrees with the unpaged order"
+
+
 def test_inactive_assets_are_never_returned(make_asset, make_collection):
     token = uuid.uuid4().hex
     word = uuid.uuid4().hex
@@ -314,25 +359,31 @@ def test_api_rejects_oversized_limit_and_clamps_recoverable_paging(admin_user, m
         make_asset(title=f"Route paging asset {token} {i}")
 
     client = TestClient(app)
-    login = client.post("/api/auth/login", json={"username": "admin", "password": "admin"})
-    assert login.status_code == 200
-    headers = {"Authorization": f"Bearer {login.json()['token']}"}
+    # The client owns a worker thread that opens its own thread-local SQLite
+    # connection; left open, that connection keeps the database file locked and
+    # the session-scoped cleanup cannot remove the temp dir on Windows.
+    try:
+        login = client.post("/api/auth/login", json={"username": "admin", "password": "admin"})
+        assert login.status_code == 200
+        headers = {"Authorization": f"Bearer {login.json()['token']}"}
 
-    # Unchanged from before this ticket: oversize and non-numeric limits are
-    # framework validation errors, not a silent clamp to 200.
-    oversized = client.get("/api/assets", params={"limit": 9999}, headers=headers)
-    non_numeric = client.get("/api/assets", params={"limit": "abc"}, headers=headers)
-    assert oversized.status_code == 422
-    assert non_numeric.status_code == 422
+        # Unchanged from before this ticket: oversize and non-numeric limits are
+        # framework validation errors, not a silent clamp to 200.
+        oversized = client.get("/api/assets", params={"limit": 9999}, headers=headers)
+        non_numeric = client.get("/api/assets", params={"limit": "abc"}, headers=headers)
+        assert oversized.status_code == 422
+        assert non_numeric.status_code == 422
 
-    # Recoverable values are corrected and answer 200.
-    clamped = client.get("/api/assets", params={"limit": 0, "offset": -1}, headers=headers)
-    first_page = client.get("/api/assets", params={"limit": 1}, headers=headers)
-    assert clamped.status_code == 200
-    assert len(clamped.json()["items"]) == 1
-    assert clamped.json()["items"][0]["uuid"] == first_page.json()["items"][0]["uuid"]
+        # Recoverable values are corrected and answer 200.
+        clamped = client.get("/api/assets", params={"limit": 0, "offset": -1}, headers=headers)
+        first_page = client.get("/api/assets", params={"limit": 1}, headers=headers)
+        assert clamped.status_code == 200
+        assert len(clamped.json()["items"]) == 1
+        assert clamped.json()["items"][0]["uuid"] == first_page.json()["items"][0]["uuid"]
 
-    # A keyword that sanitises to nothing must reach 200, not 500.
-    symbols = client.get("/api/assets", params={"q": "!!!"}, headers=headers)
-    assert symbols.status_code == 200
-    assert symbols.json()["total"] == client.get("/api/assets", headers=headers).json()["total"]
+        # A keyword that sanitises to nothing must reach 200, not 500.
+        symbols = client.get("/api/assets", params={"q": "!!!"}, headers=headers)
+        assert symbols.status_code == 200
+        assert symbols.json()["total"] == client.get("/api/assets", headers=headers).json()["total"]
+    finally:
+        client.close()
