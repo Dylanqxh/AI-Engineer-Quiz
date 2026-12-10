@@ -69,6 +69,8 @@ function enterApp() {
   $("#user-label").textContent = `${state.user.username} (${state.user.role})`;
   const isAdmin = state.user.role === "admin";
   $$(".admin-only").forEach(el => el.classList.toggle("hidden", !isAdmin));
+  loadSidebarCollections();
+  loadTagVocabulary().catch(() => {});   // only the manual tag box needs it
   loadLibrary();
 }
 
@@ -94,15 +96,102 @@ $("#search").addEventListener("input", (e) => {
 });
 $("#search-mode").addEventListener("change", (e) => { state.mode = e.target.value; applyConditions(); });
 $("#sort").addEventListener("change", (e) => { state.sort = e.target.value; applyConditions(); });
-$("#active-filter").addEventListener("click", () => {
-  state.media = null; state.collection = null;
-  state.includeTags = []; state.excludeTags = [];
+$("#collection-filter").addEventListener("change", (e) => {
+  state.collection = e.target.value || null;
   applyConditions();
 });
 
 // Any condition change starts over at page one: page 4 of the previous result
 // set says nothing about the new one.
 function applyConditions() { state.page = 1; loadLibrary(); }
+
+// ---------- conditions (chips) ----------
+// Every condition in force is visible and individually removable, so the
+// sidebar's toggles never have to be the only way back out of a filter.
+$("#conditions").addEventListener("click", (e) => {
+  const target = e.target.closest("[data-remove]");
+  if (!target) return;
+  if (target.dataset.remove === "all") clearConditions();
+  else removeCondition(target.dataset.remove, target.dataset.value);
+  applyConditions();
+});
+
+function clearConditions() {
+  state.q = ""; $("#search").value = "";
+  state.media = null; state.collection = null;
+  state.includeTags = []; state.excludeTags = [];
+  state.sort = "newest"; $("#sort").value = "newest";
+  state.page = 1;
+}
+
+function removeCondition(kind, value) {
+  if (kind === "q") { state.q = ""; $("#search").value = ""; }
+  else if (kind === "media") state.media = null;
+  else if (kind === "collection") state.collection = null;
+  else if (kind === "include") state.includeTags = state.includeTags.filter(n => n !== value);
+  else if (kind === "exclude") state.excludeTags = state.excludeTags.filter(n => n !== value);
+}
+
+function conditionChip(kind, value, label, cls = "") {
+  return `<button class="chip ${cls}" data-remove="${kind}" data-value="${esc(value)}"
+    title="Remove this condition">${esc(label)}<span class="x">&times;</span></button>`;
+}
+
+function collectionLabel() {
+  const select = $("#collection-filter");
+  const option = select && [...select.options].find(o => o.value === String(state.collection));
+  return option ? option.textContent : "collection";
+}
+
+function renderConditions() {
+  const chips = [];
+  if (state.q) chips.push(conditionChip("q", "", `“${state.q}”`));
+  if (state.collection) chips.push(conditionChip("collection", "", collectionLabel()));
+  state.includeTags.forEach(name => chips.push(conditionChip("include", name, "#" + name, "include")));
+  state.excludeTags.forEach(name => chips.push(conditionChip("exclude", name, "−" + name, "exclude")));
+  if (state.media) chips.push(conditionChip("media", "", state.media));
+  const box = $("#conditions");
+  box.classList.toggle("hidden", chips.length === 0);
+  box.innerHTML = chips.join("") +
+    (chips.length ? '<button class="chip chip-clear" data-remove="all">Clear all</button>' : "");
+  // Keep the sidebar controls showing the same state the chips do.
+  const select = $("#collection-filter");
+  if (select && select.value !== (state.collection || "")) select.value = state.collection || "";
+}
+
+// ---------- tag vocabulary ----------
+// The facet list is only the top 25, so it cannot answer "does this tag
+// exist?". The full vocabulary comes from /api/tags and is the gate for the
+// manual input box: a typo must be reported, not silently return zero rows.
+let knownTags = new Set();
+
+async function loadTagVocabulary() {
+  const data = await api("/api/tags");
+  knownTags = new Set(data.tags.map(t => t.name));
+}
+
+$("#tag-input").addEventListener("keydown", (e) => {
+  if (e.key !== "Enter") return;
+  e.preventDefault();
+  const raw = e.target.value.trim();
+  if (!raw) return;
+  const excludes = raw.startsWith("−") || raw.startsWith("-");
+  const name = (excludes ? raw.slice(1) : raw).trim().toLowerCase();
+  if (!name) return;
+  if (!knownTags.has(name)) {
+    $("#tag-input-error").textContent = `Tag "${name}" does not exist.`;
+    $("#tag-input-error").classList.remove("hidden");
+    return;
+  }
+  $("#tag-input-error").classList.add("hidden");
+  if (excludes) {
+    if (!state.excludeTags.includes(name)) state.excludeTags.push(name);
+  } else if (!state.includeTags.includes(name)) {
+    state.includeTags.push(name);
+  }
+  e.target.value = "";
+  applyConditions();
+});
 
 function libraryParams(snapshot) {
   const p = new URLSearchParams({
@@ -149,33 +238,43 @@ function renderGrid(items, total) {
   $$("#grid .card").forEach(c => c.addEventListener("click", () => openAsset(c.dataset.uuid)));
 }
 
-// Shows which conditions are in force; the single chip doubles as "clear them".
-function renderConditions() {
-  const labels = [];
-  if (state.media) labels.push(state.media);
-  state.includeTags.forEach(name => labels.push("#" + name));
-  state.excludeTags.forEach(name => labels.push("−" + name));
-  if (state.collection) labels.push("collection");
-  const chip = $("#active-filter");
-  chip.classList.toggle("hidden", labels.length === 0);
-  chip.textContent = labels.join(" · ");
-}
-
-function toggleInclude(name) {
-  const at = state.includeTags.indexOf(name);
-  if (at === -1) state.includeTags.push(name); else state.includeTags.splice(at, 1);
+// Moves a tag between the include and exclude sides (or off both). Requiring
+// and forbidding one tag at once can only ever match nothing, so a click that
+// would contradict itself replaces the other condition instead of stacking it.
+function toggleTag(mode, name) {
+  const list = mode === "exclude" ? state.excludeTags : state.includeTags;
+  const other = mode === "exclude" ? state.includeTags : state.excludeTags;
+  const at = list.indexOf(name);
+  if (at === -1) {
+    list.push(name);
+    const opposite = other.indexOf(name);
+    if (opposite !== -1) other.splice(opposite, 1);
+  } else {
+    list.splice(at, 1);
+  }
   applyConditions();
 }
 
 function renderFacets(facets) {
+  (facets.tags || []).forEach(t => knownTags.add(t.value));
   $("#facet-media").innerHTML = (facets.media_types || []).map(m =>
     `<li class="${state.media===m.value?'active':''}" data-media="${m.value}"><span>${m.value}</span><span class="count">${m.count}</span></li>`).join("");
-  $("#facet-tags").innerHTML = (facets.tags || []).slice(0, 18).map(t =>
-    `<li class="${state.includeTags.includes(t.value)?'active':''}" data-tag="${esc(t.value)}"><span>${esc(t.value)}</span><span class="count">${t.count}</span></li>`).join("");
+  $("#facet-tags").innerHTML = (facets.tags || []).slice(0, 18).map(t => {
+    const inc = state.includeTags.includes(t.value);
+    const exc = state.excludeTags.includes(t.value);
+    return `<li class="facet-tag">
+      <span class="name">${esc(t.value)}</span><span class="count">${t.count}</span>
+      <button class="tag-toggle inc${inc ? ' on' : ''}" data-mode="include" data-tag="${esc(t.value)}"
+              title="Require this tag">+</button>
+      <button class="tag-toggle exc${exc ? ' on' : ''}" data-mode="exclude" data-tag="${esc(t.value)}"
+              title="Exclude this tag">&minus;</button>
+    </li>`;
+  }).join("");
   $$("#facet-media li").forEach(li => li.addEventListener("click", () => {
     state.media = state.media===li.dataset.media?null:li.dataset.media; applyConditions();
   }));
-  $$("#facet-tags li").forEach(li => li.addEventListener("click", () => toggleInclude(li.dataset.tag)));
+  $$("#facet-tags .tag-toggle").forEach(btn =>
+    btn.addEventListener("click", () => toggleTag(btn.dataset.mode, btn.dataset.tag)));
 }
 
 // ---------- asset detail drawer ----------
@@ -252,11 +351,13 @@ async function openAsset(uuid) {
     $("#tag-add")?.addEventListener("keydown", async (e) => {
       if (e.key === "Enter" && e.target.value.trim()) {
         await api("/api/assets/"+uuid+"/tags", { json: { name: e.target.value.trim() } });
+        loadTagVocabulary().catch(() => {});
         openAsset(uuid);
       }
     });
     $$("#tag-row .rm").forEach(rm => rm.addEventListener("click", async () => {
       await api("/api/assets/"+uuid+"/tags/"+encodeURIComponent(rm.dataset.tag), { method: "DELETE" });
+      loadTagVocabulary().catch(() => {});
       openAsset(uuid);
     }));
     $("#d-share")?.addEventListener("click", async () => {
@@ -301,6 +402,18 @@ async function uploadFiles(files) {
 }
 
 // ---------- collections ----------
+// The sidebar dropdown and the Collections view read the same endpoint; the
+// dropdown is a shortcut, so a failure there must not take the grid with it.
+async function loadSidebarCollections() {
+  try {
+    const data = await api("/api/collections");
+    const select = $("#collection-filter");
+    select.innerHTML = '<option value="">All collections</option>' +
+      data.collections.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
+    select.value = state.collection || "";
+  } catch { /* the filters and the grid still work without the dropdown */ }
+}
+
 async function loadCollections() {
   const data = await api("/api/collections");
   $("#collection-list").innerHTML = data.collections.map(c =>

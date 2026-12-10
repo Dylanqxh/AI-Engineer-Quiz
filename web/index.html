@@ -57,12 +57,21 @@
 
         <div id="facets" class="facets">
           <div class="facet-group">
+            <h4>Collection</h4>
+            <select id="collection-filter" class="wide">
+              <option value="">All collections</option>
+            </select>
+          </div>
+          <div class="facet-group">
             <h4>Media type</h4>
             <ul id="facet-media"></ul>
           </div>
           <div class="facet-group">
             <h4>Top tags</h4>
             <ul id="facet-tags"></ul>
+            <input id="tag-input" class="tag-input" autocomplete="off"
+                   placeholder="Add a tag — Enter includes, − excludes">
+            <p id="tag-input-error" class="error small hidden"></p>
           </div>
         </div>
       </aside>
@@ -72,7 +81,6 @@
           <div class="view-head">
             <h2 id="result-title">Library</h2>
             <div class="view-controls">
-              <span id="active-filter" class="chip hidden"></span>
               <select id="sort">
                 <option value="newest">Newest</option>
                 <option value="oldest">Oldest</option>
@@ -81,6 +89,7 @@
               </select>
             </div>
           </div>
+          <div id="conditions" class="chips hidden"></div>
           <div id="grid" class="grid"></div>
           <div id="load-error" class="inline-error hidden"></div>
           <div id="empty" class="empty hidden">No assets yet. Click Upload to get started.</div>
