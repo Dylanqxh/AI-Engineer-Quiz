@@ -1,5 +1,6 @@
 # Keepstack runtime data
 data/
+data-demo/          # scratch directory used by the demo walkthrough in SUBMISSION.md
 *.db
 *.db-wal
 *.db-shm
