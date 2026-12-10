@@ -16,17 +16,23 @@ from typing import Optional
 from . import ai
 from .db import get_conn
 
+# Every sort ends with the id in the same direction as its primary key. SQLite
+# leaves the order of equal keys undefined, and equal keys are the norm here:
+# created_at only has second resolution, titles repeat, sizes repeat. Without a
+# unique tie-break two pages of one query can only be stitched together by
+# luck — a row may show up twice and another never show up at all.
 SORTS = {
-    "newest": "a.created_at DESC",
-    "oldest": "a.created_at ASC",
-    "name": "a.title ASC",
-    "largest": "a.size DESC",
+    "newest": "a.created_at DESC, a.id DESC",
+    "oldest": "a.created_at ASC, a.id ASC",
+    "name": "a.title ASC, a.id ASC",
+    "largest": "a.size DESC, a.id DESC",
 }
 
-# bm25() is only evaluated where the FTS5 MATCH applies, so a keyword query has
-# to keep asset_fts in FROM. That is safe: the virtual table holds exactly one
-# row per asset (rowid = assets.id), so it can never multiply rows the way a
-# tags or collections join would.
+# asset_fts stays in FROM for keyword queries because MATCH can only be
+# evaluated against it. It is not a ranking source: the requested sort wins even
+# when there is a keyword. That is safe row-count-wise too — the virtual table
+# holds exactly one row per asset (rowid = assets.id), so it can never multiply
+# rows the way a tags or collections join would.
 _FTS_CLAUSE = "assets a JOIN asset_fts ON asset_fts.rowid = a.id"
 _PLAIN_CLAUSE = "assets a"
 
@@ -69,12 +75,11 @@ def build_query(
     where.append("a.status = ?")
     params.append(status)
 
-    # Verbatim carried over from the previous implementation: a keyword that
-    # sanitises down to nothing (e.g. "!!!") is still bound as MATCH ''. Making
-    # that a non-filter is a separate ticket.
-    has_keyword = bool(q.strip())
-    keyword = _fts_query(q) if has_keyword else ""
-    if has_keyword:
+    # A keyword that sanitises down to nothing ("!!!", or just spaces) is the
+    # same thing as no keyword: MATCH '' is a syntax error, and an empty
+    # condition must never narrow the result set.
+    keyword = _fts_query(q)
+    if keyword:
         from_ = _FTS_CLAUSE
         where.append("asset_fts MATCH ?")
         params.append(keyword)
@@ -90,8 +95,10 @@ def build_query(
                      "WHERE ca.asset_id = a.id AND ca.collection_id = ?)")
         params.append(collection_id)
 
-    # Only whitelisted fragments reach ORDER BY, so this is not an injection point.
-    order = "bm25(asset_fts)" if has_keyword else SORTS.get(sort, SORTS["newest"])
+    # Only whitelisted fragments reach ORDER BY, so this is not an injection
+    # point. The sort applies with or without a keyword; an unknown sort falls
+    # back to newest rather than surfacing an error.
+    order = SORTS.get(sort, SORTS["newest"])
 
     return {"from": from_, "where": where, "params": params, "order": order}
 
@@ -109,6 +116,14 @@ def search(
     offset: int = 0,
 ) -> dict:
     conn = get_conn()
+
+    # SQLite silently treats a negative OFFSET as 0 and a zero LIMIT as "no
+    # rows", so a UI that computes page numbers could quietly show page one
+    # while claiming another offset. Clamp the recoverable cases here; the 200
+    # row ceiling stays in the route's Query(le=200) so an oversized limit keeps
+    # answering 422 exactly as it did before.
+    limit = max(limit, 1)
+    offset = max(offset, 0)
 
     # Semantic mode ranks the candidate pool by embedding similarity.
     if mode == "semantic" and q.strip():

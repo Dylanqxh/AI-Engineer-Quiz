@@ -162,3 +162,9 @@ search(q="harbor", tag="approved") -> total=0
   两个收口方向：把标签过滤改成"从 tag 出发"（`a.id IN (SELECT asset_id FROM asset_tags WHERE tag_id = ...)`），或保留索引但写明用途。选后者，因为 SPEC 附录已锁定"每个标签一个 `EXISTS`/`NOT EXISTS`"，改成 `IN` 会同时推翻那条决定并让 T04 的排除条件另做一套；而 `(tag_id, asset_id)` 正是"素材带哪些标签"反向查询（多标签、按标签聚合 facet）需要的方向。索引保留、注释据实改写，本 ticket 不为它引入查询改动。
 
 - **2026-12-10 T02 实现记录（T03 的 500 被按住）**：`q="!!!"` 净化后为空串仍绑 `MATCH ''` → `OperationalError`，与改前一致。修复属 T03（"净化后为空视为无关键词"），本 ticket 刻意保留并在 `search.py` 注释、`test_filters.py` 的 `xfail(strict=True)` 用例里各留一处，T03 修好后该用例会以 XPASS 失败，提醒把它改成正式断言。
+
+- **2026-12-10 T03 实现记录（422 用例落在 L3）**：TICKETS T03 写"全部通过公开函数 `search()` 断言"，但 `limit=9999` / `limit=abc` 的 422 由 `app.py` 的 `Query(le=200)` 在框架校验阶段产生，`search()` 里没有这条上限（直接调用路由函数也拿不到校验结果）。按 SPEC §5.2 的分层，排序、跨页、下限夹紧、`q=!!!` 用 L1（`search()`）断言；两条 422 与 `offset=-1` 的 200 用 `pytest.importorskip("httpx")` + `TestClient`（L3）放在 `test_filters.py` 末尾。CI 无 httpx 时该用例 skip（模拟 CI 安装集实测 37 passed / 3 skipped），本地全绿。
+
+- **2026-12-10 T03 实现记录（bm25 用例改为排序用例）**：T02 的 `test_keyword_ranking_stays_relevance_ordered` 钉的是"关键词按 bm25 排"，与本 ticket"有关键词时也遵守所选排序"直接冲突，已替换为 `test_keyword_obeys_requested_sort_not_relevance`：三条素材的关键词重复次数与创建顺序相反，bm25 会给最旧的一条排第一，所选 `newest` 会给最新的一条排第一，因此该用例只在 ORDER BY 里确实是所选排序时通过；同一用例顺带断言 `oldest == newest` 反转与未知 `sort` 回退。
+
+- **2026-12-10 T03 实现记录（夹紧位置与性能）**：`limit/offset` 的夹紧放在 `search()` 入口，语义模式分支也一并覆盖（其分页是 Python 切片，负 offset 会从尾部取值）；本 ticket 不验收语义模式，此处只是共用一处夹紧。查询计划复核：关键词路径仍以 FTS 为驱动（`SCAN asset_fts` → `SEARCH a USING INTEGER PRIMARY KEY` → `TEMP B-TREE FOR ORDER BY`），2 万条实测 `q=harbor`（20 命中）9.6 ms（含 `_facets` 的 10 ms 既有开销）、宽泛关键词（20000 命中）39 ms，与 T02 记录同量级，去掉 bm25 未带来回退。

@@ -1,9 +1,15 @@
-"""Query-layer tests for composite filtering.
+"""Query-layer tests for composite filtering, sorting and paging.
 
-Covers the parameter-binding defect fixed here: before this ticket any query
-carrying ``tag`` or ``collection_id`` returned zero rows, alone or combined.
-The assertions deliberately look only at the returned uuid set and ``total`` —
-the contract is "which assets match", not how the SQL is assembled.
+Covers the parameter-binding defect fixed in the builder ticket: before it, any
+query carrying ``tag`` or ``collection_id`` returned zero rows, alone or
+combined. It also covers the sorting/paging ticket: the requested sort wins
+even when there is a keyword, equal sort keys are tie-broken by id, recoverable
+paging values are clamped, and a keyword that sanitises to nothing is not a
+filter.
+
+The assertions deliberately look only at the returned uuid set, its order and
+``total`` — the contract is "which assets match, in which order", not how the
+SQL is assembled.
 
 Each case tags its rows with a unique token, so rows created by other suites
 can neither satisfy nor break a filter. Keyword tests use a second token that
@@ -12,7 +18,6 @@ for both would make the keyword match through the tag column.
 """
 from __future__ import annotations
 
-import sqlite3
 import uuid
 
 import pytest
@@ -23,6 +28,10 @@ from keepstack.db import get_conn, init_db as _init_db
 
 def _uuids(result: dict) -> set[str]:
     return {item["uuid"] for item in result["items"]}
+
+
+def _order(result: dict) -> list[str]:
+    return [item["uuid"] for item in result["items"]]
 
 
 def test_tag_filter_alone(make_asset):
@@ -123,25 +132,95 @@ def test_unknown_tag_returns_empty_result():
     assert result["items"] == []
 
 
-def test_keyword_ranking_stays_relevance_ordered(make_asset):
-    """Ranking must still be bm25, not insertion/PK order.
+def test_keyword_obeys_requested_sort_not_relevance(make_asset):
+    """A keyword query must sort the way the user asked, not by bm25.
 
-    The rank is computed where the FTS MATCH applies; a rewrite that leaves it
-    out silently falls back to whatever order the scan produced, which is
-    exactly the kind of regression no other case here would catch.
+    The row with the most keyword occurrences is also the *oldest* one, so a
+    relevance ranking and ``sort=newest`` disagree — the order below can only
+    come out right if the requested sort is what reached ORDER BY. All three
+    rows share one created_at, so the id tie-break is what makes the order
+    defined at all.
     """
     token = uuid.uuid4().hex
-    # Same length, same token, one/two/three occurrences of "harbor".
-    once = make_asset(title=f"harbor alpha bravo charlie {token}")
-    twice = make_asset(title=f"harbor harbor alpha charlie {token}")
-    thrice = make_asset(title=f"harbor harbor harbor alpha {token}")
+    stamp = "2026-01-01T00:00:00Z"
+    first = make_asset(title=f"harbor harbor harbor alpha {token}", created_at=stamp)
+    second = make_asset(title=f"harbor harbor bravo {token}", created_at=stamp)
+    third = make_asset(title=f"harbor charlie {token}", created_at=stamp)
 
-    result = search.search(q=f"harbor {token}")
+    newest = search.search(q=f"harbor {token}", sort="newest")
+    oldest = search.search(q=f"harbor {token}", sort="oldest")
 
-    assert [item["uuid"] for item in result["items"]] == [
-        thrice["uuid"], twice["uuid"], once["uuid"],
-    ]
-    assert result["total"] == 3
+    assert newest["total"] == 3
+    assert _order(newest) == [third["uuid"], second["uuid"], first["uuid"]]
+    # Ascending and descending are mirror images, which is only true when both
+    # directions share the same tie-break.
+    assert _order(oldest) == [first["uuid"], second["uuid"], third["uuid"]]
+    assert _order(oldest) == list(reversed(_order(newest)))
+
+    # An unknown sort is not an error: it falls back to the default order.
+    assert _order(search.search(q=f"harbor {token}", sort="bogus")) == _order(newest)
+
+
+def test_same_second_rows_stitch_across_pages(make_asset):
+    """Rows with identical sort keys must not repeat or vanish between pages.
+
+    created_at only has second resolution and every fixture payload has the
+    same size, so ``newest``/``oldest``/``largest`` are all fully tied here and
+    ``name`` ties on the shared title prefix. Without an id tie-break SQLite is
+    free to return a different order per query, which shows up as a duplicated
+    or missing row once the pages are concatenated.
+    """
+    token = uuid.uuid4().hex
+    stamp = "2026-02-02T03:04:05Z"
+    created = [make_asset(title=f"Boundary asset {token} {i}", created_at=stamp) for i in range(3)]
+
+    for sort in ("newest", "oldest", "name", "largest"):
+        full = search.search(q=token, sort=sort)
+        merged: list[str] = []
+        for page in range(4):
+            merged += _order(search.search(q=token, sort=sort, limit=1, offset=page))
+
+        assert full["total"] == 3
+        assert len(merged) == 3, f"{sort}: pages returned {len(merged)} rows for 3 assets"
+        assert len(set(merged)) == 3, f"{sort}: a row repeated across pages"
+        assert set(merged) == {a["uuid"] for a in created}
+        assert merged == _order(full), f"{sort}: paging order disagrees with the full page"
+
+
+def test_paging_lower_bounds_are_clamped(make_asset):
+    """limit<1 and offset<0 are recoverable input, so they are corrected, not
+    rejected: SQLite would otherwise read a negative offset as 0 and a zero
+    limit as an empty page."""
+    token = uuid.uuid4().hex
+    for i in range(3):
+        make_asset(title=f"Clamped asset {token} {i}")
+
+    full = search.search(q=token)
+    assert full["total"] == 3
+
+    for bad_limit in (0, -5):
+        isolated = search.search(q=token, limit=bad_limit)
+        assert len(isolated["items"]) == 1, f"limit={bad_limit} must clamp to 1"
+        assert isolated["items"][0]["uuid"] == full["items"][0]["uuid"]
+
+    first_page = search.search(q=token, limit=2)
+    for bad_offset in (-1, -500):
+        clamped = search.search(q=token, limit=2, offset=bad_offset)
+        assert _order(clamped) == _order(first_page)
+        assert clamped["total"] == 3
+
+
+def test_symbol_only_keyword_is_not_a_filter(make_asset):
+    """``_fts_query`` strips every character of "!!!", and ``MATCH ''`` is an
+    FTS5 syntax error. An empty condition must behave like blank input instead
+    of raising."""
+    make_asset(title=f"Symbol query bystander {uuid.uuid4().hex}")
+
+    unfiltered = search.search()
+    for q in ("!!!", "   ", "-_/"):
+        result = search.search(q=q)
+        assert result["total"] == unfiltered["total"], f"q={q!r} narrowed the result set"
+        assert _order(result) == _order(unfiltered)
 
 
 def test_keyword_pagination_binds_limit_and_offset(make_asset):
@@ -181,21 +260,6 @@ def test_media_type_filter_combines_with_keyword(make_asset):
     assert videos["total"] == 1 and documents["total"] == 1
 
 
-@pytest.mark.xfail(raises=sqlite3.OperationalError, strict=True,
-                   reason="MATCH '' raises until the keyword sanitising ticket lands")
-def test_symbol_only_keyword_still_errors(make_asset):
-    """Pins today's behaviour so the follow-up ticket cannot miss it.
-
-    ``_fts_query("!!!")`` yields an empty query string and FTS5 rejects
-    ``MATCH ''``. Turning that into "no keyword" belongs to the sorting
-    ticket; when it does, this case starts failing loudly and gets replaced by
-    its real assertion.
-    """
-    make_asset(title=f"Symbol query bystander {uuid.uuid4().hex}")
-
-    search.search(q="!!!")
-
-
 def test_inactive_assets_are_never_returned(make_asset, make_collection):
     token = uuid.uuid4().hex
     word = uuid.uuid4().hex
@@ -229,3 +293,46 @@ def test_asset_tags_index_is_created_idempotently(init_db):
 
     assert "idx_asset_tags_tag" in before
     assert _tag_indexes() == before
+
+
+# --- route layer -----------------------------------------------------------
+# The 200-row ceiling is enforced by the route's Query(le=200), i.e. inside the
+# framework, so it is the one boundary search() cannot demonstrate. httpx is a
+# dev extra (CI installs requirements + pytest only), hence importorskip: the
+# case is skipped where it cannot run and proves the status codes everywhere
+# else.
+
+
+def test_api_rejects_oversized_limit_and_clamps_recoverable_paging(admin_user, make_asset):
+    pytest.importorskip("httpx", reason="TestClient needs httpx, a dev extra")
+    from fastapi.testclient import TestClient
+
+    from keepstack.app import app
+
+    token = uuid.uuid4().hex
+    for i in range(3):
+        make_asset(title=f"Route paging asset {token} {i}")
+
+    client = TestClient(app)
+    login = client.post("/api/auth/login", json={"username": "admin", "password": "admin"})
+    assert login.status_code == 200
+    headers = {"Authorization": f"Bearer {login.json()['token']}"}
+
+    # Unchanged from before this ticket: oversize and non-numeric limits are
+    # framework validation errors, not a silent clamp to 200.
+    oversized = client.get("/api/assets", params={"limit": 9999}, headers=headers)
+    non_numeric = client.get("/api/assets", params={"limit": "abc"}, headers=headers)
+    assert oversized.status_code == 422
+    assert non_numeric.status_code == 422
+
+    # Recoverable values are corrected and answer 200.
+    clamped = client.get("/api/assets", params={"limit": 0, "offset": -1}, headers=headers)
+    first_page = client.get("/api/assets", params={"limit": 1}, headers=headers)
+    assert clamped.status_code == 200
+    assert len(clamped.json()["items"]) == 1
+    assert clamped.json()["items"][0]["uuid"] == first_page.json()["items"][0]["uuid"]
+
+    # A keyword that sanitises to nothing must reach 200, not 500.
+    symbols = client.get("/api/assets", params={"q": "!!!"}, headers=headers)
+    assert symbols.status_code == 200
+    assert symbols.json()["total"] == client.get("/api/assets", headers=headers).json()["total"]
