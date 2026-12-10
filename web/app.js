@@ -24,7 +24,13 @@ async function api(path, opts = {}) {
   const { cancel, ...rest } = opts;
   const headers = rest.headers || {};
   if (state.token) headers["Authorization"] = "Bearer " + state.token;
-  if (rest.json) { headers["Content-Type"] = "application/json"; rest.body = JSON.stringify(rest.json); }
+  if (rest.json) {
+    headers["Content-Type"] = "application/json";
+    rest.body = JSON.stringify(rest.json);
+    // A JSON body makes this a write, and fetch refuses a body on GET/HEAD.
+    // Every caller that sends one is a POST unless it says otherwise.
+    rest.method = rest.method || "POST";
+  }
 
   let controller = null;
   if (cancel) {
