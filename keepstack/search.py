@@ -213,7 +213,7 @@ def search(
 
     return {
         "total": total,
-        "items": [_card(dict(r)) for r in rows],
+        "items": _attach_tags([_card(dict(r)) for r in rows], conn),
         "facets": _facets(status),
         "mode": mode,
     }
@@ -283,12 +283,46 @@ def _facets(status: str) -> dict:
     }
 
 
+def _attach_tags(items: list[dict], conn) -> list[dict]:
+    """Give each card in one page its tag names, with one query for the page.
+
+    Tags are deliberately *not* joined into the search query: a join would
+    multiply rows per tag and make COUNT(*) and the page disagree about both
+    ``total`` and the number of rows a page holds. Instead the ids of the rows
+    that were actually returned are collected first and resolved in a single
+    ``IN (...)`` lookup, so the cost is one statement per page rather than one
+    per row.
+
+    Names come back already ordered by the database, which is what makes a
+    card's tag list stable across identical requests. ``asset_tags`` is
+    keyed by (asset_id, tag_id) and ``tags.name`` is UNIQUE, so a name cannot
+    repeat within one asset. A row with no tags simply has no result rows and
+    keeps the empty list, not a missing key.
+    """
+    if not items:
+        return items
+    ids = [item["id"] for item in items]
+    placeholders = ", ".join("?" for _ in ids)
+    rows = conn.execute(
+        f"""SELECT at.asset_id, t.name FROM asset_tags at JOIN tags t ON t.id = at.tag_id
+            WHERE at.asset_id IN ({placeholders}) ORDER BY t.name""",
+        ids,
+    ).fetchall()
+    by_asset: dict[int, list[str]] = {}
+    for row in rows:
+        by_asset.setdefault(row["asset_id"], []).append(row["name"])
+    for item in items:
+        item["tags"] = by_asset.get(item["id"], [])
+    return items
+
+
 def _card(a: dict) -> dict:
     """Compact asset representation for grid/list views."""
     return {
         "id": a["id"],
         "uuid": a["uuid"],
         "title": a["title"],
+        "description": a["description"],
         "filename": a["filename"],
         "media_type": a["media_type"],
         "mime_type": a["mime_type"],

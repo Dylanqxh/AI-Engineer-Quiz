@@ -5,7 +5,8 @@ query carrying ``tag`` or ``collection_id`` returned zero rows, alone or
 combined. It also covers the sorting/paging ticket: the requested sort wins
 even when there is a keyword, equal sort keys are tie-broken by id, recoverable
 paging values are clamped, and a keyword that sanitises to nothing is not a
-filter.
+filter. Finally it covers the projection ticket: every card reports its own
+``description`` and ``tags`` without changing the match set or the page size.
 
 The assertions deliberately look only at the returned uuid set, its order and
 ``total`` — the contract is "which assets match, in which order", not how the
@@ -465,6 +466,109 @@ def test_legacy_tag_parameter_is_an_include_alias(make_asset):
     assert _uuids(search.search(tag=tag, include_tags=[second])) == {both["uuid"]}
     # Repeating the alias value through both inputs is still one condition.
     assert _uuids(search.search(tag=tag, include_tags=[tag])) == _uuids(alias)
+
+
+# --- result cards ----------------------------------------------------------
+# Two fields were added to every card: ``description`` and ``tags``. Both are
+# additive — the match set, its order and ``total`` must not move because a
+# field appeared — and the tags for a page must cost one query, not one per row.
+
+
+def test_card_carries_description_and_sorted_tags(make_asset):
+    """Tags come back for the asset, sorted by name rather than by write order."""
+    token = uuid.uuid4().hex
+    later = f"zulu-{token}"
+    earlier = f"alpha-{token}"
+    created = make_asset(title=f"Projected asset {token}", description="Harbor brief summary",
+                         tags=[later, earlier])
+
+    result = search.search(q=token)
+    card = next(item for item in result["items"] if item["uuid"] == created["uuid"])
+
+    assert card["description"] == "Harbor brief summary"
+    # Written zulu-first, so this only holds if the names are ordered by name.
+    assert card["tags"] == [earlier, later]
+
+
+def test_card_without_tags_reports_empty_list(make_asset):
+    """An untagged asset answers ``[]`` and a missing description answers None.
+
+    The key is present even when there is nothing to report, so a client never
+    has to distinguish "no tags" from "field absent".
+    """
+    token = uuid.uuid4().hex
+    created = make_asset(title=f"Bare asset {token}")
+
+    result = search.search(q=token)
+    card = next(item for item in result["items"] if item["uuid"] == created["uuid"])
+
+    assert card["description"] is None
+    assert card["tags"] == []
+
+
+def test_card_fields_do_not_change_total_or_page_size(make_asset):
+    """Adding fields must not add rows: the page still holds exactly its slice.
+
+    A tag join on the main query would multiply rows per tag and show up here
+    as an oversized page or an inflated ``total``.
+    """
+    token = uuid.uuid4().hex
+    tag = f"bulk-{token}"
+    for i in range(3):
+        make_asset(title=f"Bulk asset {token} {i}", description=f"row {i}", tags=[tag])
+
+    full = search.search(q=token)
+    pages = [search.search(q=token, limit=2, offset=n) for n in (0, 2)]
+
+    assert full["total"] == 3
+    assert len(full["items"]) == 3
+    assert [page["total"] for page in pages] == [3, 3]
+    assert [len(page["items"]) for page in pages] == [2, 1]
+    # Rows still join up exactly, and each one now carries the tag.
+    assert [i["uuid"] for p in pages for i in p["items"]] == [i["uuid"] for i in full["items"]]
+    assert all(item["tags"] == [tag] for item in full["items"])
+
+
+def test_page_tags_are_one_query_whatever_the_page_size(make_asset, monkeypatch):
+    """Five rows and one row cost the same number of statements.
+
+    A per-row lookup would scale with the page size. Recording every statement
+    the query layer issues is the only way to see that from the outside; the
+    assertion is a comparison between two page sizes, not a fixed count, so it
+    does not encode how many statements a search happens to need.
+    """
+
+    class _Recorder:
+        def __init__(self, conn):
+            self._conn = conn
+            self.statements: list[str] = []
+
+        def execute(self, sql, *args, **kwargs):
+            self.statements.append(sql)
+            return self._conn.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._conn, name)
+
+    token = uuid.uuid4().hex
+    tag = f"batch-{token}"
+    for i in range(5):
+        make_asset(title=f"Batch asset {token} {i}", tags=[tag])
+
+    recorder = _Recorder(search.get_conn())
+    monkeypatch.setattr(search, "get_conn", lambda: recorder)
+
+    narrow = search.search(q=token, limit=1)
+    one_row = list(recorder.statements)
+    recorder.statements.clear()
+    wide = search.search(q=token, limit=5)
+    five_rows = list(recorder.statements)
+
+    assert len(narrow["items"]) == 1 and len(wide["items"]) == 5
+    assert len(five_rows) == len(one_row), "the page size changed the query count"
+    # Exactly one statement resolves the page's tags; the facet aggregate also
+    # mentions asset_tags, so the id-set lookup is the one to count.
+    assert len([sql for sql in five_rows if "asset_tags" in sql and " IN (" in sql]) == 1
 
 
 # --- route layer -----------------------------------------------------------
