@@ -2,7 +2,7 @@
 
 | 项目 | 内容 |
 |---|---|
-| 状态 | 待确认（含 4 项待拍板的实现细节，见 §8） |
+| 状态 | 已确认；实现细节见 §8，任务拆分见 [TICKETS.md](TICKETS.md) |
 | 依据 | README（题面）、`ARCHITECTURE.md`、`keepstack/` 全部模块、`web/`、`tests/test_core.py`、`.github/workflows/ci.yml`、git 历史 |
 | 范围 | 只描述"要做什么、改哪里、怎么验"，不含实现代码 |
 | 目录约定 | 本题相关文档统一放在 `docs/quiz/`，后续补充文档放同一目录 |
@@ -109,15 +109,15 @@ uv run --no-sync python -m pytest -q
 
 ### F2 排序与稳定分页（后端）
 
-- **要做什么**：`sort` 白名单生效（`newest/oldest/name/largest`），**有关键词时同样生效**（去掉 bm25）；每种排序追加 `a.id` 同向 tie-break；`limit/offset` 越界夹紧后返 200。
-- **影响哪里**：`search.py`（`SORTS`、`ORDER BY`、参数夹紧）、`app.py`（`Query` 约束）。
-- **如何判断完成**：同秒 3 条素材跨页时，逐页合并无重复无遗漏；`oldest` 结果 == `newest` 反转；`offset=-1` 返回首页且 200；`limit=0` 夹到 1；`limit=9999` 夹到 200；`limit=abc` 由框架返回 422。
+- **要做什么**：`sort` 白名单生效（`newest/oldest/name/largest`），**有关键词时同样生效**（去掉 bm25）；每种排序追加 `a.id` 同向 tie-break；`offset<0`、`limit<1` 夹紧后返 200，`limit>200` 与类型错误沿用框架 422（保持既有 API 报错行为）。
+- **影响哪里**：`search.py`（`SORTS`、`ORDER BY`、参数夹紧）、`app.py`（**保留** `limit` 的 `le=200` 约束）。
+- **如何判断完成**：同秒 3 条素材跨页时，逐页合并无重复无遗漏；`oldest` 结果 == `newest` 反转；`offset=-1` 返回首页且 200；`limit=0` 夹到 1；`limit=9999` 返回 422（与改前一致）；`limit=abc` 返回 422。
 
 ### F3 CSV 导出（后端）
 
 - **要做什么**：新增 `GET /api/assets/export`，接收与列表**完全相同**的筛选/排序参数，忽略 `limit/offset`，流式输出 CSV（UTF-8 BOM），多标签用 `|` 连接，零结果出表头，成功写 `asset.export` 审计。
 - **影响哪里**：`app.py`（新路由，**必须声明在 `/api/assets/{uuid}` 之前**）、`search.py`（导出复用同一 `build_query`，新增取全部匹配的函数）。
-- **如何判断完成**：CSV 行数 == 列表 `total`；uuid 集合与逐页合并集合完全相等；顺序与列表一致；含逗号/引号/换行/中文的字段被正确引号转义且能被 `csv.reader` 原样读回；零结果只有表头；未登录 401；`Content-Type: text/csv; charset=utf-8` 且带 `Content-Disposition`。
+- **如何判断完成**：CSV 行数 == 列表 `total`；uuid 集合与逐页合并集合完全相等；顺序与列表一致；含逗号/引号/换行/中文的字段被正确引号转义且能被 `csv.reader` 原样读回；零结果只有表头；未登录 401；`Content-Type: text/csv; charset=utf-8` 且带 `Content-Disposition`；文件名时间戳取**服务器本地时间**。
 
 ### F4 修改后一致性
 
@@ -127,15 +127,15 @@ uv run --no-sync python -m pytest -q
 
 ### F5 列表页交互（前端）
 
-- **要做什么**：侧栏新增"集合"下拉；标签行加 `+`/`−` 按钮（包含/排除）；加手动输入框补漏（facet 只有 top 25）；顶部条件 chips 区（每项 `×` + Clear all）；分页控件（上一页/下一页 + 第 X/Y 页 + 总数）；导出按钮；加载失败/下载失败提示；`AbortController` 竞态保护；筛选/排序变更回第一页。
+- **要做什么**：侧栏新增"集合"下拉；标签行加 `+`/`−` 按钮（包含/排除）；加手动输入框补漏（facet 只有 top 25）；顶部条件 chips 区（每项 `×` + Clear all）；分页控件（上一页/下一页 + 第 X/Y 页 + 总数）；导出按钮；加载失败/下载失败提示；`AbortController` 竞态保护；筛选/排序变更回第一页；零结果时隐藏分页区并显示空态文案。
 - **影响哪里**：`web/index.html`、`web/app.js`、`web/styles.css`。
-- **如何判断完成**：页面能展示当前全部生效条件并逐项移除；点 Clear all 后关键词、集合、标签、媒体类型全清、排序回 newest、回第一页；每页 12 条；快速连点标签后最终渲染结果与最后一次条件一致；导出按钮用点击瞬间条件快照；断网/500 时有可见提示而非白屏。
+- **如何判断完成**：页面能展示当前全部生效条件并逐项移除；点 Clear all 后关键词、集合、标签、媒体类型全清、排序回 newest、回第一页；每页 12 条；快速连点标签后最终渲染结果与最后一次条件一致；导出按钮用点击瞬间条件快照；断网/500 时有可见提示而非白屏；接口返回 `tags` 但列表卡片**暂不展示标签**（仅导出与详情使用）；0 条结果时分页区隐藏、显示空态文案。
 
 ### F6 可复现数据
 
 - **要做什么**：新增幂等脚本 `python -m keepstack demo`，构造题面场景数据。
 - **影响哪里**：新增 `keepstack/demo.py`，`__main__.py` 加一个分支。
-- **如何判断完成**：连跑两次不产生重复素材；生成数据满足：≥3 条同秒 `created_at` 且跨页边界、≥4 页总量、含逗号/引号/换行的标题或描述、中文标签、1 条 `inactive`、1 条同时命中包含与排除的素材、1 条只有 `harbor` 无标签的干扰项。
+- **如何判断完成**：连跑两次不产生重复素材；**不依赖 `seed` 是否跑过**（自建 admin 用户与所需集合，已按 `name` 判重）；生成数据满足：≥3 条同秒 `created_at` 且跨页边界、≥4 页总量、含逗号/引号/换行的标题或描述、中文标签、1 条 `inactive`、1 条同时命中包含与排除的素材、1 条只有 `harbor` 无标签的干扰项。
 
 ### F7 测试与交付文档
 
@@ -170,7 +170,7 @@ build_query(q, media_type, include_tags, exclude_tags, collection_id, status, so
 - 标签名归一：`strip().lower()` 后**去重**（题面"重复标签不影响结果"）。
 - 关键词净化：沿用 `_fts_query()` 的字符过滤规则；**净化后为空串则视为"无关键词"**（与空白输入等价），不再拼 `MATCH ""`。
 - 排序：`SORTS` 只保留 `newest/oldest/name/largest`，每项显式带 `id` 同向 tie-break（如 `a.created_at DESC, a.id DESC`）；未知 `sort` 回退 `newest`。
-- 分页：`limit = min(max(limit,1),200)`、`offset = max(offset,0)`；`total` 与 `items` 用**同一份** `where/params` 计算。
+- 分页：`limit = max(limit, 1)`（上限 200 仍由 `app.py` 的 `Query(le=200)` 校验，超出走框架 422，保持既有报错行为）、`offset = max(offset, 0)`；`total` 与 `items` 用**同一份** `where/params` 计算。
 
 ### 4.2 结果卡片：补字段但不引入 N+1
 
@@ -186,6 +186,7 @@ export_all(filters...) -> Iterator[list[str]]   # 逐行 yield，内部 fetchman
 - 路由 `GET /api/assets/export` **必须注册在 `/api/assets/{uuid}` 之前**（Starlette 顺序匹配，否则 `uuid="export"` 会 404）。
 - 输出：`StreamingResponse(generator, media_type="text/csv; charset=utf-8")`，生成器第一行先 `yield "\ufeff"` 再写表头；用 `csv.writer` 写 `io.StringIO` 再逐行 yield（保证换行/引号按 RFC4180 转义）。
 - 表头固定：`uuid,title,description,filename,media_type,tags,created_at`；`tags` 用 `"|".join(sorted(names))`（排序保证同一素材多次导出稳定）。
+- 文件名：`keepstack-export-YYYYMMDD-HHMMSS.csv`，时间戳取**服务器本地时间**，纯 ASCII。
 - 审计：`log("asset.export", user=user, detail=f"{n} rows", ip=client_ip(request))`。**审计失败不得影响导出**（try/except 包裹）。
 
 ### 4.4 接口关系
@@ -217,7 +218,7 @@ export_all(filters...) -> Iterator[list[str]]   # 逐行 yield，内部 fetchman
 | `collection_id=0` | 视为不限制（沿用现有 falsy 语义） |
 | `offset` 超总数 | 空 `items` + 真实 `total`，200 |
 | `limit=0` / 负数 | 夹到 1 |
-| `limit>200` | 夹到 200 |
+| `limit>200` | 422（框架校验，与改前一致） |
 | `limit=abc` | 422（框架） |
 | 零匹配导出 | 只有表头 + BOM |
 | 字段含 `,` `"` `\n` | 引号包裹、`"` 双写，可被 `csv.reader` 还原 |
@@ -259,7 +260,7 @@ L3 用 `importorskip` 保证 CI 不红、本地更严；**CI 必绿的覆盖由 
 | 7 | CSV 转义 | 含 `,` `"` `\n` 的字段 round-trip；中文不乱码；有 BOM |
 | 8 | 零结果导出 | 仅表头 |
 | 9 | 修改后 | PATCH/加标签/删标签后查询与导出同步 |
-| 10 | 非法参数 | `offset=-1`→首页、`limit=0`→1、`limit=9999`→200、`limit=abc`→422 |
+| 10 | 非法参数 | `offset=-1`→首页、`limit=0`→1、`limit=9999`→422、`limit=abc`→422 |
 | 11 | 特殊字符 | `q=!!!` 不 500 |
 | 12 | 鉴权 | 未登录列表/导出均 401 |
 
@@ -279,7 +280,7 @@ L3 用 `importorskip` 保证 CI 不红、本地更严；**CI 必绿的覆盖由 
 - 手工场景 1–6 全部通过。
 - 导出/列表在数据不变时**逐条一致**（同序、同集合）。
 - `SUBMISSION.md` 含：运行与验证步骤、实测数字、主要取舍、限制与未完成项、多标签格式、已知问题（7–11 项）。
-- 提交历史保留上游，新增约 7 个语义 commit，不 squash/amend/rebase。
+- 提交历史保留上游，**1 ticket = 1 commit**（共 11 个，见 [TICKETS.md](TICKETS.md)），不 squash/amend/rebase。
 
 ---
 
@@ -317,14 +318,22 @@ L3 用 `importorskip` 保证 CI 不红、本地更严；**CI 必绿的覆盖由 
 
 ---
 
-## 8. 待拍板的实现细节
+## 8. 实现细节确认记录
 
-| # | 问题 | 默认取值 | 备选 |
+原 4 项默认取值已于拆分 ticket 阶段确认，另在拆分过程中新增 6 项，一并记录：
+
+| # | 问题 | 最终决定 | 备注 |
 |---|---|---|---|
-| 1 | `q` 净化后为空（如 `!!!`） | 视为无关键词，返回全部筛选结果 | 返回 0 条 |
-| 2 | 导出的 `status` | 忽略客户端传入值，强制 `active` | 沿用参数 |
-| 3 | 标签手动输入框输入不存在的标签 | 提示"标签不存在"，不写入筛选 | 允许写入（结果必为 0） |
-| 4 | demo 数据规模 | 约 40 条（30 条 harbor 场景），每页 12 条 → 4 页 | 更小/更大 |
+| 1 | `q` 净化后为空（如 `!!!`） | 视为无关键词，返回全部筛选结果 | 与"空白 = 不限制"一致 |
+| 2 | 导出的 `status` | 忽略客户端传入值，强制 `active` | 题面"只返回 active 素材" |
+| 3 | 标签输入框输入不存在的标签 | 提示"标签不存在"，不写入筛选 | 避免静默 0 条被当成 bug |
+| 4 | demo 数据规模 | 约 40 条（30 条 harbor 场景），每页 12 条 → 4 页 | 覆盖跨页与同秒场景 |
+| 5 | `limit>200` 的行为 | **保留既有 422**（不改 `Query(le=200)`） | 只夹紧下限（`limit<1`、`offset<0`），上限沿用原 API 报错行为 |
+| 6 | demo 脚本是否自建用户与集合 | 自建 admin 与所需集合，按 `name` 判重 | 不依赖 `seed` 是否执行过 |
+| 7 | 列表卡片是否展示标签 | 接口返回 `tags`，UI 暂不展示 | 仅供导出与详情使用 |
+| 8 | 0 条结果时分页控件 | 隐藏分页区 + 显示空态文案 | 避免"第 1/0 页"这类无意义展示 |
+| 9 | 导出文件名时间戳时区 | 服务器本地时间 | 纯 ASCII 文件名 |
+| 10 | ticket 与 commit 的对应 | **1 ticket = 1 commit**（共 11 个） | 取代原"约 7 个语义 commit"的粒度描述 |
 
 ---
 
@@ -340,7 +349,7 @@ L3 用 `importorskip` 保证 CI 不红、本地更严；**CI 必绿的覆盖由 
 | 查询参数 | 重复参数 `include_tag` / `exclude_tag`，旧的 `tag` 作为 include 兼容别名 |
 | SQL | 每个标签一个 `EXISTS` / `NOT EXISTS`，包含∩排除 ≠ ∅ 时短路返回空 |
 | 排序 | 彻底放弃 bm25，一律按所选排序；追加 `id` 同向 tie-break；保留 `name`/`largest` |
-| 分页 | 保持 `limit/offset`（默认 60、上限 200）；越界夹紧返 200；非数字交框架 422；超界返回空页 + 真实 total |
+| 分页 | 保持 `limit/offset`（默认 60、上限 200）；`offset<0`、`limit<1` 夹紧返 200；`limit>200` 与非数字沿用框架 422；超界返回空页 + 真实 total |
 | 导出端点 | `GET /api/assets/export`，声明在 `{uuid}` 之前，忽略 `limit/offset`，与列表共用 `build_query()` |
 | 下载方式 | `fetch` + Bearer → `Blob` → `<a download>`，失败弹明确提示 |
 | CSV 格式 | `\|` 连接多标签，字段交 `csv` 模块转义；UTF-8 带 BOM；ISO 时间原样；流式输出；零结果出表头；写 `asset.export` 审计；ASCII 文件名 |
@@ -348,4 +357,4 @@ L3 用 `importorskip` 保证 CI 不红、本地更严；**CI 必绿的覆盖由 
 | 清除 | 单个 Clear all + 每个 chip 的 `×` |
 | 每页条数 | 12（seed 24 条 → 2 页） |
 | 竞态 | `AbortController` 统一封装在 `api()`；导出用点击瞬间的条件快照 |
-| 交付 | 分支 `feature/composite-filter-export`；约 7 个语义 commit，测试先行；SUBMISSION.md 四段 + 多标签格式 + 已知问题；README 与上游文档一字不改 |
+| 交付 | 分支 `feature/composite-filter-export`；**1 ticket = 1 commit**（11 个，见 [TICKETS.md](TICKETS.md)），测试先行；SUBMISSION.md 四段 + 多标签格式 + 已知问题；README 与上游文档一字不改 |

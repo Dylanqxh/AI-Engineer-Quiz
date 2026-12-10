@@ -87,7 +87,7 @@ rows  : []        # 期望 [1]
 | Q7 | 标签参数形态：重复参数 / 逗号分隔 / JSON / POST body？ | 重复参数 + `tag` 兼容别名 | **同推荐** | 标签名可能含逗号；`URLSearchParams.append` 天然对应；导出端点可原样复用同一组参数，"一致性"成为结构性保证 |
 | Q8 | "必须包含全部标签"的 SQL：EXISTS / JOIN+GROUP BY / IN 子查询？ | EXISTS | **同推荐** | JOIN 会让 `COUNT(*)` 膨胀、`total` 失真；EXISTS 逐条叠加，天然支持任意包含+排除组合且不产生重复行 |
 | Q9 | 关键词下是否放弃 bm25？tie-break 用什么？既有 `name`/`largest` 留不留？ | 放弃 bm25；`id` 同向 tie-break；保留 | **同推荐** | 题面写死"有关键词时也遵守所选排序"；`id` 唯一单调且能让 ASC/DESC 互为镜像，便于断言"无重复无遗漏" |
-| Q10 | API 用 `limit/offset` 还是 `page/page_size`？越界报错还是夹紧？超界返回空页还是跳末页？ | 保留 `limit/offset`；夹紧返 200；返回空页 | **同推荐** | 改参数名破坏既有契约；越界属可恢复输入，报错会让 UI 多一套分支；返回空页保证"页码/总数/结果"三者自洽 |
+| Q10 | API 用 `limit/offset` 还是 `page/page_size`？越界报错还是夹紧？超界返回空页还是跳末页？ | 保留 `limit/offset`；夹紧返 200；返回空页 | **同推荐，但上限例外**：`limit<1`、`offset<0` 夹紧；`limit>200` 保留既有 422（见 §5 修订记录） | 改参数名破坏既有契约；越界属可恢复输入，报错会让 UI 多一套分支；返回空页保证"页码/总数/结果"三者自洽。上限沿用原有报错行为，避免改变既有 API 契约 |
 
 ### 第 4 轮：导出契约
 
@@ -104,7 +104,7 @@ rows  : []        # 期望 [1]
 |---|---|---|---|---|
 | Q15 | 筛选区形态 / 清除语义 / 每页条数 | 侧栏 `+`/`−` + 手动输入补漏；单个 Clear all + 每项 `×`；12 条 | **同推荐** | facet 只返回 top 25，必须有输入框兜底；两个清除按钮会产生"清了一半"的困惑；12 条让 seed 的 24 条正好 2 页 |
 | Q16 | 竞态：AbortController / 请求序号 / 两者 | AbortController，统一封装；导出用条件快照 | **同推荐** | 能真正取消在途请求；`AbortError` 只需在 `api()` 里识别一次；导出用快照才不会自己破坏"导出与列表一致" |
-| Q17 | 分支名与 commit 粒度 | `feature/composite-filter-export`；约 7 个语义 commit，测试先行 | **同推荐** | 题面"Review 结合提交历史讨论关键决策"，历史本身是评分材料 |
+| Q17 | 分支名与 commit 粒度 | `feature/composite-filter-export`；约 7 个语义 commit，测试先行 | **同推荐，粒度改为 1 ticket = 1 commit（共 11 个）** | 题面"Review 结合提交历史讨论关键决策"，历史本身是评分材料；按 ticket 切分后每个 commit 恰好对应一个可验证的行为变化 |
 | Q18 | SUBMISSION.md 范围 / 是否改 README | 四段 + 多标签格式 + 已知问题；README 一字不改 | **同推荐** | README 是考卷；新增信息全收进 SUBMISSION.md，评审阅读路径最短 |
 
 ---
@@ -118,18 +118,19 @@ rows  : []        # 期望 [1]
 ├── 查询：include_tag/exclude_tag 重复参数 → EXISTS 子查询 → 放弃 bm25 + id tie-break → limit/offset 夹紧
 ├── 导出：GET /api/assets/export（先于 {uuid} 注册）→ 共用 build_query → 流式 + BOM + `|` 连接
 ├── 交互：侧栏 +/− + 输入框 → chips + Clear all → 每页 12 → AbortController
-└── 交付：feature/composite-filter-export · 7 个语义 commit · SUBMISSION.md · 不动 README
+└── 交付：feature/composite-filter-export · 1 ticket = 1 commit（11 个） · SUBMISSION.md · 不动 README
 ```
 
 ---
 
 ## 4. 尚未拍板的实现细节
 
-见 [SPEC.md](SPEC.md) §8，共 4 项（空关键词语义、导出 `status`、标签输入框校验、demo 数据规模）。
-实现时若仍无明确指示，按 SPEC 中的默认取值执行，并在 SUBMISSION.md 的"取舍"一节注明。
+无。原 SPEC §8 的 4 项默认取值，连同拆分 ticket 时新增的 6 项，均已在 2026-12-10 确认，见 [SPEC.md](SPEC.md) §8 与 [TICKETS.md](TICKETS.md) 末尾。
 
 ---
 
 ## 5. 过程偏差记录
 
 - 原计划"docs 提交放在最后"，实际改为**先落文档再实现**：需求与决策在动手前成形，历史顺序与真实思考顺序一致，也更便于评审先读结论再看代码。
+- **2026-12-10 修订（Q10 分页越界）**：原决定"`limit>200` 夹到 200 返 200"。拆分 ticket 时发现这与 `app.py` 现有的 `Query(60, le=200)` 冲突（该约束会先返回 422），属于"改变既有 API 报错行为"。经确认改为：**只夹紧下限（`limit<1`、`offset<0`），上限保留 422**。影响 SPEC §3-F2、§4.1、§4.5、§5.3、附录，以及 TICKETS T03。
+- **2026-12-10 修订（Q17 提交粒度）**：由"约 7 个语义 commit"改为"1 ticket = 1 commit，共 11 个"，使每个 commit 对应一个可独立验证的行为变化。
