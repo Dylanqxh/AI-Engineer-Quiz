@@ -55,7 +55,7 @@ curl -s -X POST localhost:8000/api/auth/login -H 'Content-Type: application/json
 
 ## 2. 实测结果
 
-数据基线（`python -m keepstack demo`，本机 Windows / Python 3.13.14）：
+数据基线（`python -m keepstack demo`，本机 Windows / Python 3.12.15）：
 
 ```
 Demo catalogue ready: 40 assets (39 active), 2 collections, 5 tags (40 created, 0 already present).
@@ -133,7 +133,7 @@ empty state                            : 0 结果时只有「No assets match the
 - `status` 参数仍可由客户端指定（既有契约），导出端点则强制 `active`。
 - 语义搜索入口已从 UI 移除，后端保留但不适配筛选条件。
 - 导出无进度条、无断点续传、不落盘；不做跨请求快照。
-- 未部署、未 push、未合并（按题面由需求方决定）。
+- 本轮（T07–T11 与附带修复，共 7 个 commit）提交在本地 `feature/composite-filter-export` 分支，尚未 push；T01–T06 已在 `origin/feature/composite-filter-export` 上。`origin/main` 未合并（按题面由需求方决定）。
 - 第 2 轮定下的 7–11 项未修，见 §6。
 
 ---
