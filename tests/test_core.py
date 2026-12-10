@@ -6,13 +6,12 @@ repository. Run with:  python -m pytest -q
 import io
 import json
 import os
-import tempfile
 from pathlib import Path
 
 import pytest
 
-os.environ["KEEPSTACK_DATA_DIR"] = tempfile.mkdtemp(prefix="keepstack-test-")
-os.environ["KEEPSTACK_AI_ENABLED"] = "false"
+# The throwaway data directory and AI toggle are set once in conftest.py,
+# before keepstack.config is imported.
 
 from PIL import Image  # noqa: E402
 

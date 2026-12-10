@@ -147,3 +147,8 @@ search(q="harbor", tag="approved") -> total=0
 - **2026-12-10 修订（Q10 分页越界）**：原决定"`limit>200` 夹到 200 返 200"。拆分 ticket 时发现这与 `app.py` 现有的 `Query(60, le=200)` 冲突（该约束会先返回 422），属于"改变既有 API 报错行为"。经确认改为：**只夹紧下限（`limit<1`、`offset<0`），上限保留 422**。影响 SPEC §3-F2、§4.1、§4.5、§5.3、附录，以及 TICKETS T03。
 - **2026-12-10 修订（Q17 提交粒度）**：由"约 7 个语义 commit"改为"1 ticket = 1 commit，共 11 个"，使每个 commit 对应一个可独立验证的行为变化。
 - **2026-12-10 修订（T02 验收前提）**：原文写"单标签、单集合、单关键词、无条件的查询结果与改前逐条一致"，前提不成立——实测单标签与单集合当前就返回 0 行（见 §1.1 补测）。T02 的验收改为：带标签/集合的五种查询形态从 0 行变为正确结果；只要求纯关键词与无条件查询不回归。
+- **2026-12-10 T01 实现记录（夹具作用域）**：按 TICKETS T01 要求，`init_db`、`admin_user`、`make_asset`、`make_collection` 均为 session 级。为避免 session 级工厂把数据泄漏给后续用例（T03 跨页合并、T06 导出行数都依赖精确的 `total`），另加一个 autouse 的 function 级清理夹具：记录每个用例新建的素材/集合，用例结束即删除（先删 `asset_fts` 与 `assets`，再删集合）。session 级保证建库与用户只做一次，清理夹具保证用例之间互不影响。
+
+  这条清理设计有一个必须写明的约束：**不要从 session 级夹具里调用 `make_asset` / `make_collection`**。工厂产出的行由 function 级夹具记账，在 session setup 阶段造的数据会被算在"第一个恰好运行的用例"名下，并在该用例结束时删掉，后续用例复用 session 夹具时会拿到已不存在的行。需要跨用例的边界数据（T03 同秒素材、T07 demo 场景）必须在用例内部现造。该约束已写进 `tests/conftest.py` 的模块 docstring。
+
+  另外，临时数据目录由 session 收尾的 `_reclaim_data_dir` 在 `shutil.rmtree` 中回收（先关闭主线程连接，否则 Windows 上删除打开中的 `keepstack.db` 会失败）。不加这一步，每次 `pytest` 都会在系统临时目录留下一个约 300 KB 的 `keepstack-test-*` 树。
