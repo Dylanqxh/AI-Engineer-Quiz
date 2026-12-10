@@ -340,6 +340,133 @@ def test_asset_tags_index_is_created_idempotently(init_db):
     assert _tag_indexes() == before
 
 
+# --- include / exclude tags ------------------------------------------------
+# Two lists, two meanings: every include tag must be present, and no exclude tag
+# may be. Each case owns uniquely named tags, so rows from other suites can
+# neither satisfy the filter nor be counted by it.
+
+
+def test_include_tags_require_every_tag(make_asset):
+    """Two include tags are an AND, not an OR: only the row holding both."""
+    token = uuid.uuid4().hex
+    approved = f"approved-{token}"
+    campaign = f"campaign-{token}"
+    other = f"other-{token}"
+
+    both = make_asset(title=f"Approved campaign brief {token}", tags=[approved, campaign])
+    make_asset(title=f"Approved only brief {token}", tags=[approved, other])
+    make_asset(title=f"Campaign only brief {token}", tags=[campaign, other])
+
+    result = search.search(include_tags=[approved, campaign])
+
+    assert _uuids(result) == {both["uuid"]}
+    assert result["total"] == 1
+
+
+def test_exclude_tag_drops_every_asset_holding_it(make_asset):
+    """One exclude tag removes a row whatever else it carries."""
+    token = uuid.uuid4().hex
+    marked = f"marked-{token}"
+    internal = f"internal-{token}"
+    internalised = f"internalised-{token}"
+
+    kept = make_asset(title=f"Public asset {token}", tags=[marked, f"public-{token}"])
+    dropped = make_asset(title=f"Internal asset {token}", tags=[marked, internal])
+    # The near-miss tag must not be caught by ``internal``: exclusion matches
+    # the full name, so this row stays.
+    near_miss = make_asset(title=f"Internalised asset {token}", tags=[marked, internalised])
+
+    result = search.search(include_tags=[marked], exclude_tags=[internal])
+
+    assert _uuids(result) == {kept["uuid"], near_miss["uuid"]}
+    assert result["total"] == 2
+    assert dropped["uuid"] not in _uuids(result)
+
+
+def test_repeated_include_tag_changes_nothing(make_asset):
+    """Sending the same tag twice must not narrow the result a second time."""
+    token = uuid.uuid4().hex
+    tag = f"once-{token}"
+
+    hit = make_asset(title=f"Tagged once {token}", tags=[tag])
+    make_asset(title=f"Untagged {token}", tags=[f"other-{token}"])
+
+    single = search.search(include_tags=[tag])
+    repeated = search.search(include_tags=[tag, tag, tag])
+
+    assert _uuids(repeated) == {hit["uuid"]}
+    assert repeated["total"] == single["total"] == 1
+    assert _order(repeated) == _order(single)
+
+
+def test_tag_names_ignore_case_and_padding(make_asset):
+    """Tags are stored lowercased, so a shouty or padded name is the same tag."""
+    token = uuid.uuid4().hex
+    tag = f"approved-{token}"
+    other = f"other-{token}"
+
+    tagged = make_asset(title=f"Case asset {token}", tags=[tag])
+    bystander = make_asset(title=f"Case bystander {token}", tags=[other])
+    both = make_asset(title=f"Case both {token}", tags=[tag, other])
+
+    lower = search.search(include_tags=[tag])
+    padded = search.search(include_tags=[f"  {tag.upper()}  "])
+    excluded = search.search(include_tags=[other], exclude_tags=[f" {tag.upper()} "])
+
+    assert _uuids(lower) == {tagged["uuid"], both["uuid"]}
+    assert _order(padded) == _order(lower)
+    assert lower["total"] == padded["total"] == 2
+    # Both sides normalise the same way: from the rows carrying ``other``, the
+    # one that also carries ``approved`` is dropped.
+    assert _uuids(excluded) == {bystander["uuid"]}
+    assert excluded["total"] == 1
+
+
+def test_tag_in_both_include_and_exclude_matches_nothing(make_asset):
+    """A required tag that is also forbidden admits no row — 0, not an error."""
+    token = uuid.uuid4().hex
+    tag = f"contradiction-{token}"
+    row = make_asset(title=f"Contradictory asset {token}", tags=[tag])
+
+    # The row exists and the tag alone does select it, so the empty answer
+    # below comes from the contradictory pair, not from missing data.
+    assert _uuids(search.search(include_tags=[tag])) == {row["uuid"]}
+
+    for include, exclude in (
+        ([tag], [tag]),
+        ([tag, f"other-{token}"], [tag.upper()]),
+    ):
+        result = search.search(include_tags=include, exclude_tags=exclude)
+        assert result["total"] == 0, f"include={include} exclude={exclude}"
+        assert result["items"] == []
+
+
+def test_legacy_tag_parameter_is_an_include_alias(make_asset):
+    """``tag`` and ``include_tag`` must be the same filter, and merge as one set.
+
+    merging matters: a client sending both must get the intersection of the two
+    conditions, not a union, and the alias must not be counted twice.
+    """
+    token = uuid.uuid4().hex
+    tag = f"alias-{token}"
+    second = f"alias-second-{token}"
+
+    only_first = make_asset(title=f"Alias first {token}", tags=[tag])
+    both = make_asset(title=f"Alias both {token}", tags=[tag, second])
+
+    alias = search.search(tag=tag)
+    modern = search.search(include_tags=[tag])
+
+    assert _uuids(alias) == {only_first["uuid"], both["uuid"]}
+    assert _order(alias) == _order(modern)
+    assert alias["total"] == modern["total"] == 2
+
+    # Alias and repeated parameter are merged into one include set.
+    assert _uuids(search.search(tag=tag, include_tags=[second])) == {both["uuid"]}
+    # Repeating the alias value through both inputs is still one condition.
+    assert _uuids(search.search(tag=tag, include_tags=[tag])) == _uuids(alias)
+
+
 # --- route layer -----------------------------------------------------------
 # The 200-row ceiling is enforced by the route's Query(le=200), i.e. inside the
 # framework, so it is the one boundary search() cannot demonstrate. httpx is a
@@ -385,5 +512,67 @@ def test_api_rejects_oversized_limit_and_clamps_recoverable_paging(admin_user, m
         symbols = client.get("/api/assets", params={"q": "!!!"}, headers=headers)
         assert symbols.status_code == 200
         assert symbols.json()["total"] == client.get("/api/assets", headers=headers).json()["total"]
+    finally:
+        client.close()
+
+
+def test_api_binds_repeated_tag_parameters(admin_user, make_asset, make_collection):
+    """The query-layer cases call search() directly, so they never exercise the
+    HTTP parameter shape. Here the ticket's four-condition scenario travels as
+    repeated ``include_tag``/``exclude_tag`` query parameters, which is the only
+    way a browser can send several values without inventing a separator.
+    """
+    pytest.importorskip("httpx", reason="TestClient needs httpx, a dev extra")
+    from fastapi.testclient import TestClient
+
+    from keepstack.app import app
+
+    token = uuid.uuid4().hex
+    word = uuid.uuid4().hex
+    approved = f"approved-{token}"
+    campaign = f"campaign-{token}"
+    internal = f"internal-{token}"
+    collection = make_collection(f"Collection {token}")
+
+    target = make_asset(title=f"Harbor brief {word}", tags=[approved, campaign],
+                        collection=collection)
+    # Fails one condition each: the excluded tag, and the missing second tag.
+    make_asset(title=f"Harbor brief {word}", tags=[approved, campaign, internal],
+               collection=collection)
+    make_asset(title=f"Harbor brief {word}", tags=[approved], collection=collection)
+
+    client = TestClient(app)
+    try:
+        login = client.post("/api/auth/login", json={"username": "admin", "password": "admin"})
+        assert login.status_code == 200
+        headers = {"Authorization": f"Bearer {login.json()['token']}"}
+
+        combined = client.get("/api/assets", headers=headers, params=[
+            ("q", word),
+            ("collection_id", str(collection["id"])),
+            ("include_tag", approved),
+            ("include_tag", campaign),
+            ("exclude_tag", internal),
+        ])
+        assert combined.status_code == 200
+        assert [item["uuid"] for item in combined.json()["items"]] == [target["uuid"]]
+        assert combined.json()["total"] == 1
+
+        # The legacy alias answers exactly like the repeated parameter.
+        alias = client.get("/api/assets", params={"q": word, "tag": approved}, headers=headers)
+        modern = client.get("/api/assets", params=[("q", word), ("include_tag", approved)],
+                            headers=headers)
+        assert alias.status_code == modern.status_code == 200
+        assert alias.json()["items"] == modern.json()["items"]
+        # All three keyword hits carry ``approved``; none carry ``internal``.
+        assert alias.json()["total"] == modern.json()["total"] == 3
+
+        # A tag required and forbidden at once is an empty 200, not an error.
+        contradiction = client.get("/api/assets", headers=headers, params=[
+            ("include_tag", approved), ("exclude_tag", approved),
+        ])
+        assert contradiction.status_code == 200
+        assert contradiction.json()["total"] == 0
+        assert contradiction.json()["items"] == []
     finally:
         client.close()

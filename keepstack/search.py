@@ -36,6 +36,15 @@ SORTS = {
 _FTS_CLAUSE = "assets a JOIN asset_fts ON asset_fts.rowid = a.id"
 _PLAIN_CLAUSE = "assets a"
 
+# One predicate per tag name, each binding its own value. Include is an
+# EXISTS, exclude a NOT EXISTS, so "all of these" and "none of those" compose
+# without grouping, joins or row multiplication. Tags are stored lowercased
+# and matched by full name, never by fragment.
+_TAG_PRESENT = ("EXISTS (SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id "
+                "WHERE at.asset_id = a.id AND t.name = ?)")
+_TAG_ABSENT = ("NOT EXISTS (SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id "
+               "WHERE at.asset_id = a.id AND t.name = ?)")
+
 
 def _fts_query(q: str) -> str:
     """Turn user text into a safe FTS5 prefix query."""
@@ -43,11 +52,43 @@ def _fts_query(q: str) -> str:
     return " ".join(f'"{t}"*' for t in terms)
 
 
+def _normalise_tags(values) -> list[str]:
+    """Canonical form of a tag name list: stripped, lowercased, de-duplicated.
+
+    Tags are stored lowercased by every write path, so this is the only
+    reasonable comparison form. De-duplication matters before the SQL is built:
+    a name repeated in ``include_tag`` must not narrow the result a second
+    time, and the include/exclude intersection check must see each name once.
+    Order is preserved so the generated SQL and its values stay predictable.
+    """
+    names: list[str] = []
+    for value in values:
+        name = (value or "").strip().lower()
+        if name and name not in names:
+            names.append(name)
+    return names
+
+
+def _tag_filters(tag: Optional[str], include_tags, exclude_tags) -> tuple[list[str], list[str]]:
+    """Resolve tag conditions into a single (include, exclude) pair.
+
+    ``tag`` is the pre-existing single-tag parameter. It is an alias for
+    ``include_tag``, not a third kind of filter, so both are merged into one
+    include set and de-duplicated — a client that sends both must not get the
+    two conditions OR-ed or counted twice.
+    """
+    include = _normalise_tags([*(include_tags or []), *([tag] if tag else [])])
+    exclude = _normalise_tags(exclude_tags or [])
+    return include, exclude
+
+
 def build_query(
     *,
     q: str = "",
     media_type: Optional[str] = None,
     tag: Optional[str] = None,
+    include_tags: Optional[list[str]] = None,
+    exclude_tags: Optional[list[str]] = None,
     collection_id: Optional[int] = None,
     status: str = "active",
     sort: str = "newest",
@@ -63,6 +104,12 @@ def build_query(
     Tag and collection filters are EXISTS predicates rather than joins: they
     live entirely inside the fragment that owns their placeholder, and they
     cannot add rows to the outer query whatever they match.
+
+    Tag conditions arrive as two lists: every ``include_tags`` name must be
+    present (AND), every ``exclude_tags`` name must be absent (AND NOT).
+    ``tag`` is the legacy single-name alias for the include side and is merged
+    with it. A name that appears on both sides is the caller's contradiction —
+    ``search()`` answers it without running the query at all.
 
     Returns ``{"from": str, "where": [str], "params": [Any], "order": str}``.
     One ``params`` list binds ``from``+``where`` and is reused, unchanged and in
@@ -86,10 +133,15 @@ def build_query(
     if media_type:
         where.append("a.media_type = ?")
         params.append(media_type)
-    if tag:
-        where.append("EXISTS (SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id "
-                     "WHERE at.asset_id = a.id AND t.name = ?)")
-        params.append(tag.lower())
+
+    include, exclude = _tag_filters(tag, include_tags, exclude_tags)
+    for name in include:
+        where.append(_TAG_PRESENT)
+        params.append(name)
+    for name in exclude:
+        where.append(_TAG_ABSENT)
+        params.append(name)
+
     if collection_id:
         where.append("EXISTS (SELECT 1 FROM collection_assets ca "
                      "WHERE ca.asset_id = a.id AND ca.collection_id = ?)")
@@ -108,6 +160,8 @@ def search(
     q: str = "",
     media_type: Optional[str] = None,
     tag: Optional[str] = None,
+    include_tags: Optional[list[str]] = None,
+    exclude_tags: Optional[list[str]] = None,
     collection_id: Optional[int] = None,
     status: str = "active",
     sort: str = "newest",
@@ -129,7 +183,19 @@ def search(
     if mode == "semantic" and q.strip():
         return _semantic_search(q, media_type, status, limit, offset)
 
-    spec = build_query(q=q, media_type=media_type, tag=tag, collection_id=collection_id,
+    include, exclude = _tag_filters(tag, include_tags, exclude_tags)
+
+    # "Must have X and must not have X" admits no row. Answering it from the
+    # condition itself is not only cheaper than asking SQLite the same
+    # question: it keeps the result well defined instead of a count that
+    # depends on how AND-ing NOT EXISTS happens to be planned. Facets are a
+    # whole-library aggregate that never reflects filters, so they stay
+    # identical to a normal search and the response keeps its shape.
+    if set(include) & set(exclude):
+        return {"total": 0, "items": [], "facets": _facets(status), "mode": mode}
+
+    spec = build_query(q=q, media_type=media_type, include_tags=include,
+                       exclude_tags=exclude, collection_id=collection_id,
                        status=status, sort=sort)
     where_sql = " AND ".join(spec["where"])
 
