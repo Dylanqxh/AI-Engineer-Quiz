@@ -1,19 +1,48 @@
 /* Keepstack single-page client. Vanilla JS, no build step. */
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
-const state = { token: localStorage.getItem("keepstack_token"), user: null,
-  q: "", mode: "keyword", media: null, tag: null, sort: "newest", collection: null };
+
+// One page of the library grid. The offset is derived from the page number, so
+// there is exactly one place where "which rows are on screen" is decided.
+const PAGE_SIZE = 12;
+
+const state = {
+  token: localStorage.getItem("keepstack_token"), user: null,
+  q: "", mode: "keyword", media: null, collection: null,
+  includeTags: [], excludeTags: [],   // tag names, already appended as repeated params
+  sort: "newest", page: 1, total: 0,
+};
 
 // ---------- API helper ----------
+// Requests are cancellable per key: starting a new library request aborts the
+// previous one, so a slow response describing an older set of conditions can
+// never repaint the grid after a newer one has. Cancellation lives here rather
+// than at each call site — one implementation, one place to get it right.
+const inflight = new Map();
+
 async function api(path, opts = {}) {
-  const headers = opts.headers || {};
+  const { cancel, ...rest } = opts;
+  const headers = rest.headers || {};
   if (state.token) headers["Authorization"] = "Bearer " + state.token;
-  if (opts.json) { headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(opts.json); }
-  const res = await fetch(path, { ...opts, headers });
-  if (res.status === 401) { logout(); throw new Error("unauthorised"); }
-  if (!res.ok) { const t = await res.text(); throw new Error(t || res.statusText); }
-  return res.headers.get("content-type")?.includes("json") ? res.json() : res;
+  if (rest.json) { headers["Content-Type"] = "application/json"; rest.body = JSON.stringify(rest.json); }
+
+  let controller = null;
+  if (cancel) {
+    inflight.get(cancel)?.abort();
+    controller = new AbortController();
+    inflight.set(cancel, controller);
+    rest.signal = controller.signal;
+  }
+  try {
+    const res = await fetch(path, { ...rest, headers });
+    if (res.status === 401) { logout(); throw new Error("unauthorised"); }
+    if (!res.ok) { const t = await res.text(); throw new Error(t || res.statusText); }
+    return res.headers.get("content-type")?.includes("json") ? res.json() : res;
+  } finally {
+    if (controller && inflight.get(cancel) === controller) inflight.delete(cancel);
+  }
 }
+
 
 function toast(msg, kind = "ok") {
   const t = $("#toast"); t.textContent = msg; t.className = "toast " + kind;
@@ -58,22 +87,52 @@ $$(".nav-item").forEach(btn => btn.addEventListener("click", () => {
 
 // ---------- library / search ----------
 let searchTimer;
-$("#search").addEventListener("input", (e) => { state.q = e.target.value; clearTimeout(searchTimer); searchTimer = setTimeout(loadLibrary, 250); });
-$("#search-mode").addEventListener("change", (e) => { state.mode = e.target.value; loadLibrary(); });
-$("#sort").addEventListener("change", (e) => { state.sort = e.target.value; loadLibrary(); });
-$("#active-filter").addEventListener("click", () => { state.media = null; state.tag = null; state.collection = null; loadLibrary(); });
+$("#search").addEventListener("input", (e) => {
+  state.q = e.target.value;
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(applyConditions, 250);
+});
+$("#search-mode").addEventListener("change", (e) => { state.mode = e.target.value; applyConditions(); });
+$("#sort").addEventListener("change", (e) => { state.sort = e.target.value; applyConditions(); });
+$("#active-filter").addEventListener("click", () => {
+  state.media = null; state.collection = null;
+  state.includeTags = []; state.excludeTags = [];
+  applyConditions();
+});
+
+// Any condition change starts over at page one: page 4 of the previous result
+// set says nothing about the new one.
+function applyConditions() { state.page = 1; loadLibrary(); }
+
+function libraryParams(snapshot) {
+  const p = new URLSearchParams({
+    q: snapshot.q, sort: snapshot.sort, mode: snapshot.mode,
+    limit: String(PAGE_SIZE), offset: String((snapshot.page - 1) * PAGE_SIZE),
+  });
+  if (snapshot.media) p.set("media_type", snapshot.media);
+  if (snapshot.collection) p.set("collection_id", snapshot.collection);
+  // Repeated parameters rather than a separator: a tag name may contain a comma.
+  snapshot.includeTags.forEach(name => p.append("include_tag", name));
+  snapshot.excludeTags.forEach(name => p.append("exclude_tag", name));
+  return p.toString();
+}
 
 async function loadLibrary() {
-  const p = new URLSearchParams({ q: state.q, sort: state.sort, mode: state.mode, limit: "120" });
-  if (state.media) p.set("media_type", state.media);
-  if (state.tag) p.set("tag", state.tag);
-  if (state.collection) p.set("collection_id", state.collection);
-  const data = await api("/api/assets?" + p.toString());
-  renderFacets(data.facets);
-  renderGrid(data.items, data.total);
-  const filt = state.media || (state.tag ? "#" + state.tag : null) || (state.collection ? "collection" : null);
-  $("#active-filter").classList.toggle("hidden", !filt);
-  if (filt) $("#active-filter").textContent = filt;
+  $("#load-error").classList.add("hidden");
+  try {
+    const data = await api("/api/assets?" + libraryParams(state), { cancel: "library" });
+    state.total = data.total;
+    renderFacets(data.facets);
+    renderGrid(data.items, data.total);
+    renderConditions();
+  } catch (err) {
+    // A cancelled request is not a failure — the newest one is still running.
+    if (err.name === "AbortError") return;
+    // Keep the previous results on screen and say what happened, instead of
+    // blanking the grid or failing silently.
+    $("#load-error").textContent = "Could not load results. Check your connection and try again.";
+    $("#load-error").classList.remove("hidden");
+  }
 }
 
 function renderGrid(items, total) {
@@ -90,13 +149,33 @@ function renderGrid(items, total) {
   $$("#grid .card").forEach(c => c.addEventListener("click", () => openAsset(c.dataset.uuid)));
 }
 
+// Shows which conditions are in force; the single chip doubles as "clear them".
+function renderConditions() {
+  const labels = [];
+  if (state.media) labels.push(state.media);
+  state.includeTags.forEach(name => labels.push("#" + name));
+  state.excludeTags.forEach(name => labels.push("−" + name));
+  if (state.collection) labels.push("collection");
+  const chip = $("#active-filter");
+  chip.classList.toggle("hidden", labels.length === 0);
+  chip.textContent = labels.join(" · ");
+}
+
+function toggleInclude(name) {
+  const at = state.includeTags.indexOf(name);
+  if (at === -1) state.includeTags.push(name); else state.includeTags.splice(at, 1);
+  applyConditions();
+}
+
 function renderFacets(facets) {
   $("#facet-media").innerHTML = (facets.media_types || []).map(m =>
     `<li class="${state.media===m.value?'active':''}" data-media="${m.value}"><span>${m.value}</span><span class="count">${m.count}</span></li>`).join("");
   $("#facet-tags").innerHTML = (facets.tags || []).slice(0, 18).map(t =>
-    `<li class="${state.tag===t.value?'active':''}" data-tag="${esc(t.value)}"><span>${esc(t.value)}</span><span class="count">${t.count}</span></li>`).join("");
-  $$("#facet-media li").forEach(li => li.addEventListener("click", () => { state.media = state.media===li.dataset.media?null:li.dataset.media; loadLibrary(); }));
-  $$("#facet-tags li").forEach(li => li.addEventListener("click", () => { state.tag = state.tag===li.dataset.tag?null:li.dataset.tag; loadLibrary(); }));
+    `<li class="${state.includeTags.includes(t.value)?'active':''}" data-tag="${esc(t.value)}"><span>${esc(t.value)}</span><span class="count">${t.count}</span></li>`).join("");
+  $$("#facet-media li").forEach(li => li.addEventListener("click", () => {
+    state.media = state.media===li.dataset.media?null:li.dataset.media; applyConditions();
+  }));
+  $$("#facet-tags li").forEach(li => li.addEventListener("click", () => toggleInclude(li.dataset.tag)));
 }
 
 // ---------- asset detail drawer ----------
@@ -228,11 +307,12 @@ async function loadCollections() {
     `<div class="collection-card" data-id="${c.id}"><span class="n">${esc(c.name)}</span><span class="muted">${c.asset_count} assets</span><span class="muted">${esc(c.description||"")}</span></div>`).join("")
     || '<p class="muted">No collections yet.</p>';
   $$("#collection-list .collection-card").forEach(card => card.addEventListener("click", () => {
-    state.collection = card.dataset.id; state.media = null; state.tag = null;
+    state.collection = card.dataset.id; state.media = null;
+    state.includeTags = []; state.excludeTags = [];
     $$(".nav-item").forEach(b => b.classList.remove("active"));
     $('.nav-item[data-view="library"]').classList.add("active");
     $$(".view").forEach(v => v.classList.add("hidden")); $("#view-library").classList.remove("hidden");
-    loadLibrary();
+    applyConditions();
   }));
 }
 $("#btn-new-collection").addEventListener("click", async () => {
