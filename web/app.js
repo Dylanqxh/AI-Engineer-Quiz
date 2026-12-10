@@ -10,7 +10,7 @@ const state = {
   token: localStorage.getItem("keepstack_token"), user: null,
   q: "", media: null, collection: null,
   includeTags: [], excludeTags: [],   // tag names, already appended as repeated params
-  sort: "newest", page: 1, total: 0,
+  sort: "newest", page: 1,
 };
 
 // ---------- API helper ----------
@@ -76,7 +76,7 @@ function enterApp() {
   const isAdmin = state.user.role === "admin";
   $$(".admin-only").forEach(el => el.classList.toggle("hidden", !isAdmin));
   loadSidebarCollections();
-  loadTagVocabulary().catch(() => {});   // only the manual tag box needs it
+  loadTagVocabulary();   // only the manual tag box needs it; it handles its own failure
   loadLibrary();
 }
 
@@ -132,6 +132,9 @@ function clearConditions() {
   state.includeTags = []; state.excludeTags = [];
   state.sort = "newest"; $("#sort").value = "newest";
   state.page = 1;
+  // A stale "tag does not exist" message would otherwise outlive the
+  // conditions that provoked it.
+  tagInputError("");
 }
 
 function removeCondition(kind, value) {
@@ -173,32 +176,49 @@ function renderConditions() {
 // The facet list is only the top 25, so it cannot answer "does this tag
 // exist?". The full vocabulary comes from /api/tags and is the gate for the
 // manual input box: a typo must be reported, not silently return zero rows.
+// When that request fails the gate is simply unknown, so the box is disabled
+// with an explanation — answering "does not exist" for a tag that does exist
+// would be a lie the user cannot tell apart from a typo.
 let knownTags = new Set();
+let tagVocabularyReady = false;
+
+function tagInputError(message) {
+  const box = $("#tag-input-error");
+  box.textContent = message;
+  box.classList.toggle("hidden", !message);
+}
 
 async function loadTagVocabulary() {
-  const data = await api("/api/tags");
-  knownTags = new Set(data.tags.map(t => t.name));
+  const input = $("#tag-input");
+  const recovering = !tagVocabularyReady;
+  try {
+    const data = await api("/api/tags");
+    knownTags = new Set(data.tags.map(t => t.name));
+    tagVocabularyReady = true;
+    input.disabled = false;
+    // The "unavailable" notice no longer holds; leave a "does not exist"
+    // message alone — that one is about what the user typed.
+    if (recovering) tagInputError("");
+  } catch {
+    tagVocabularyReady = false;
+    input.disabled = true;
+    input.value = "";
+    tagInputError("Tag list is unavailable — use the + / − buttons above.");
+  }
 }
 
 $("#tag-input").addEventListener("keydown", (e) => {
   if (e.key !== "Enter") return;
   e.preventDefault();
+  if (!tagVocabularyReady) return;   // disabled; the message above says why
   const raw = e.target.value.trim();
   if (!raw) return;
   const excludes = raw.startsWith("−") || raw.startsWith("-");
   const name = (excludes ? raw.slice(1) : raw).trim().toLowerCase();
   if (!name) return;
-  if (!knownTags.has(name)) {
-    $("#tag-input-error").textContent = `Tag "${name}" does not exist.`;
-    $("#tag-input-error").classList.remove("hidden");
-    return;
-  }
-  $("#tag-input-error").classList.add("hidden");
-  if (excludes) {
-    if (!state.excludeTags.includes(name)) state.excludeTags.push(name);
-  } else if (!state.includeTags.includes(name)) {
-    state.includeTags.push(name);
-  }
+  if (!knownTags.has(name)) { tagInputError(`Tag "${name}" does not exist.`); return; }
+  tagInputError("");
+  addTag(excludes ? "exclude" : "include", name);
   e.target.value = "";
   applyConditions();
 });
@@ -222,10 +242,27 @@ function libraryParams(snapshot) {
   return p.toString();
 }
 
+function snapshotConditions() {
+  return {
+    q: state.q, media: state.media, collection: state.collection,
+    includeTags: [...state.includeTags], excludeTags: [...state.excludeTags],
+    sort: state.sort,
+  };
+}
+
+// The conditions that produced the page currently on screen. A failed request
+// deliberately leaves the previous page, chips and total in place while
+// `state` already holds the newer conditions — so the export follows this
+// snapshot: the file has to describe what the page shows, not what the last
+// click asked for. It is set on every successful load, so in the normal case
+// it is identical to `state`.
+let renderedConditions = null;
+
 async function loadLibrary() {
   $("#load-error").classList.add("hidden");
+  const request = { ...snapshotConditions(), page: state.page };
   try {
-    const data = await api("/api/assets?" + libraryParams(state), { cancel: "library" });
+    const data = await api("/api/assets?" + libraryParams(request), { cancel: "library" });
     const pages = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
     // A page can fall out of range when the result set shrinks (a tag removed,
     // an asset edited away). Land on the last real page instead of an empty one.
@@ -233,17 +270,23 @@ async function loadLibrary() {
       state.page = pages;
       return loadLibrary();
     }
-    state.total = data.total;
+    renderedConditions = request;
     renderFacets(data.facets);
     renderGrid(data.items, data.total);
     renderConditions();
     renderPager(data.total);
+    // A vocabulary that failed to load stays unavailable until a retry works;
+    // one successful list response is as good a moment as any to try again.
+    if (!tagVocabularyReady) loadTagVocabulary();
   } catch (err) {
     // A cancelled request is not a failure — the newest one is still running.
     if (err.name === "AbortError") return;
     // Keep the previous results on screen and say what happened, instead of
-    // blanking the grid or failing silently.
-    $("#load-error").textContent = "Could not load results. Check your connection and try again.";
+    // blanking the grid or failing silently. Say which page is still there:
+    // the chips and the total now describe the previous conditions.
+    $("#load-error").textContent = renderedConditions
+      ? "Could not load results. The list still shows your previous conditions."
+      : "Could not load results. Check your connection and try again.";
     $("#load-error").classList.remove("hidden");
   }
 }
@@ -264,7 +307,7 @@ function renderGrid(items, total) {
       <img class="thumb" loading="lazy" src="/api/assets/${a.uuid}/thumb" alt="${esc(a.alt_text || a.title)}">
       <div class="meta">
         <span class="title" title="${esc(a.title)}">${esc(a.title)}</span>
-        <span class="sub"><span class="badge">${a.media_type}</span><span>${fmtBytes(a.size)}</span></span>
+        <span class="sub"><span class="badge">${esc(a.media_type)}</span><span>${fmtBytes(a.size)}</span></span>
       </div>
     </div>`).join("");
   $$("#grid .card").forEach(c => c.addEventListener("click", () => openAsset(c.dataset.uuid)));
@@ -284,13 +327,10 @@ function renderPager(total) {
 }
 
 async function exportCsv() {
-  // Snapshot the conditions when the button is pressed: the file must describe
-  // what the list showed then, even if a filter changes while it downloads.
-  const snapshot = {
-    q: state.q, media: state.media, collection: state.collection,
-    includeTags: [...state.includeTags], excludeTags: [...state.excludeTags],
-    sort: state.sort,
-  };
+  // Snapshot when the button is pressed: the file must describe the page on
+  // screen — the conditions that last rendered, which can be older than
+  // `state` if the newest request failed.
+  const snapshot = renderedConditions || snapshotConditions();
   const button = $("#btn-export");
   button.disabled = true;
   try {
@@ -307,8 +347,7 @@ async function exportCsv() {
     link.remove();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     toast("Export downloaded");
-  } catch (err) {
-    if (err.name === "AbortError") return;
+  } catch {
     // A failed download stays on the page with a message — never a dead end.
     toast("Export failed", "err");
   } finally {
@@ -316,27 +355,30 @@ async function exportCsv() {
   }
 }
 
-// Moves a tag between the include and exclude sides (or off both). Requiring
-// and forbidding one tag at once can only ever match nothing, so a click that
-// would contradict itself replaces the other condition instead of stacking it.
-function toggleTag(mode, name) {
+// Puts a tag on one side and takes it off the other. Requiring and forbidding
+// the same tag can only ever match nothing, so every entry point — the sidebar
+// buttons and the manual box alike — moves a tag between sides instead of
+// stacking a contradiction that would always answer zero rows.
+function addTag(mode, name) {
   const list = mode === "exclude" ? state.excludeTags : state.includeTags;
   const other = mode === "exclude" ? state.includeTags : state.excludeTags;
+  const opposite = other.indexOf(name);
+  if (opposite !== -1) other.splice(opposite, 1);
+  if (!list.includes(name)) list.push(name);
+}
+
+function toggleTag(mode, name) {
+  const list = mode === "exclude" ? state.excludeTags : state.includeTags;
   const at = list.indexOf(name);
-  if (at === -1) {
-    list.push(name);
-    const opposite = other.indexOf(name);
-    if (opposite !== -1) other.splice(opposite, 1);
-  } else {
-    list.splice(at, 1);
-  }
+  if (at === -1) addTag(mode, name);
+  else list.splice(at, 1);
   applyConditions();
 }
 
 function renderFacets(facets) {
   (facets.tags || []).forEach(t => knownTags.add(t.value));
   $("#facet-media").innerHTML = (facets.media_types || []).map(m =>
-    `<li class="${state.media===m.value?'active':''}" data-media="${m.value}"><span>${m.value}</span><span class="count">${m.count}</span></li>`).join("");
+    `<li class="${state.media===m.value?'active':''}" data-media="${esc(m.value)}"><span>${esc(m.value)}</span><span class="count">${m.count}</span></li>`).join("");
   $("#facet-tags").innerHTML = (facets.tags || []).slice(0, 18).map(t => {
     const inc = state.includeTags.includes(t.value);
     const exc = state.excludeTags.includes(t.value);
@@ -429,13 +471,13 @@ async function openAsset(uuid) {
     $("#tag-add")?.addEventListener("keydown", async (e) => {
       if (e.key === "Enter" && e.target.value.trim()) {
         await api("/api/assets/"+uuid+"/tags", { json: { name: e.target.value.trim() } });
-        loadTagVocabulary().catch(() => {});
+        loadTagVocabulary();
         openAsset(uuid);
       }
     });
     $$("#tag-row .rm").forEach(rm => rm.addEventListener("click", async () => {
       await api("/api/assets/"+uuid+"/tags/"+encodeURIComponent(rm.dataset.tag), { method: "DELETE" });
-      loadTagVocabulary().catch(() => {});
+      loadTagVocabulary();
       openAsset(uuid);
     }));
     $("#d-share")?.addEventListener("click", async () => {
@@ -487,7 +529,7 @@ async function loadSidebarCollections() {
     const data = await api("/api/collections");
     const select = $("#collection-filter");
     select.innerHTML = '<option value="">All collections</option>' +
-      data.collections.map(c => `<option value="${c.id}">${esc(c.name)}</option>`).join("");
+      data.collections.map(c => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("");
     select.value = state.collection || "";
   } catch { /* the filters and the grid still work without the dropdown */ }
 }
@@ -495,7 +537,7 @@ async function loadSidebarCollections() {
 async function loadCollections() {
   const data = await api("/api/collections");
   $("#collection-list").innerHTML = data.collections.map(c =>
-    `<div class="collection-card" data-id="${c.id}"><span class="n">${esc(c.name)}</span><span class="muted">${c.asset_count} assets</span><span class="muted">${esc(c.description||"")}</span></div>`).join("")
+    `<div class="collection-card" data-id="${esc(c.id)}"><span class="n">${esc(c.name)}</span><span class="muted">${esc(c.asset_count)} assets</span><span class="muted">${esc(c.description||"")}</span></div>`).join("")
     || '<p class="muted">No collections yet.</p>';
   $$("#collection-list .collection-card").forEach(card => card.addEventListener("click", () => {
     state.collection = card.dataset.id; state.media = null;
