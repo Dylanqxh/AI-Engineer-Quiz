@@ -178,3 +178,11 @@ search(q="harbor", tag="approved") -> total=0
 - **2026-12-10 T04 实现记录（归一化单点、别名两层可用）**：标签的 `strip().lower()`、去重、`tag` 并入 include 集合，统一由 `_tag_filters()` 一处完成，`build_query()` 与 `search()` 都调用它；`search()` 把归一化后的两份列表再传给 `build_query()`（重复调用是幂等的）。这样 `build_query()` 既接受原始参数（T06 导出会直接调它），也允许 `search()` 先用同一结果做交集判断，避免"短路判定一套归一化、SQL 又一套"。空白或纯空格的标签值在归一化阶段丢弃——否则会生成 `t.name = ''` 这种恒不命中的条件。（题面与 §4.5 都没点名这个输入，属实现自保，未单独立用例。）
 
 - **2026-12-10 T04 实现记录（排除条件的查询计划）**：`NOT EXISTS` 与 `EXISTS` 同构，`EXPLAIN QUERY PLAN` 显示每个标签仍是 `SEARCH t USING COVERING INDEX sqlite_autoindex_tags_1 (name=?)` + `SEARCH at USING COVERING INDEX sqlite_autoindex_asset_tags_1 (asset_id=? AND tag_id=?)`，驱动表仍是 FTS（关键词路径）或 `assets`（纯筛选），与 T02 记录一致：`idx_asset_tags_tag` 依旧不被选中，多标签/排除没有引入新的整表扫描。题面场景实测（临时库 6 条素材）：`q=harbor + collection + approved,campaign − internal` 命中 1 条，`inactive` 与含 `internal` 的素材均被剔除，`params` 顺序为 `['active', '"harbor"*', 'approved', 'campaign', 'internal', <collection_id>]` 与 5 个 `EXISTS`/`NOT EXISTS` 占位符同序。
+
+- **2026-12-10 T07 实现记录（demo 用子进程测，不碰共享测试库）**：`tests/test_demo.py` 不调用 `demo.run_demo()`，而是以 `python -m keepstack demo` 在独立 `KEEPSTACK_DATA_DIR` 里跑，断言直接读那个库的 SQLite 文件，查询断言另起一个子进程调 `search.search()`。原因有二：① demo 的素材不是 `make_asset` 造的，session 级清理夹具不认识它们，直接跑会污染共享测试库（T03 的跨页用例与 T06 的导出行数都依赖精确 total）；② 直接测命令本身，顺带覆盖"全新数据目录、未跑过 seed 也能起"。代价是 `test_demo.py` 约 12 秒（3 次 demo 运行），是可接受的取舍。
+
+- **2026-12-10 T07 实现记录（created_at 回写与判重键）**：`ingest_stream` 只能写"当前时间"，同秒组与"跨页边界"必须入库后 `UPDATE`；判重键用固定 `filename`（计划里唯一），命中则回写 title/description/status/created_at 并补标签，未命中才入库。这样"改过的计划再跑一次"是更新而不是留下旧副本；代价是手动改过 demo 素材的元数据会被回写覆盖，已写进 SUBMISSION §6 第 7 条。
+
+- **2026-12-10 T08–T10 实现记录（前端验证方式）**：三个 ticket 都写明"不新增自动化测试，提供手工步骤"，仓库也确实没有前端测试框架。为了不把"手点一遍"当作唯一证据，本轮另写了两份一次性脚本（不入库）：jsdom 加载真实 `index.html` + `app.js`、桩 fetch，跑筛选/分页/导出/失败/竞态的分支；再用 playwright-core 驱动本机 Chromium 走完 SPEC §5.4 的 6 步（登录、四条件、翻页、导出、改标题、导出失败）。二者都在最终状态与 T09 中间状态上跑过。结论：前端行为有本机证据，但没有 CI 看护（SUBMISSION §4 第 1 条）。
+
+- **2026-12-10 T08 实现记录（既有缺陷 D：JSON 请求用了 GET）**：`api()` 原实现把 `json` 序列化进 `opts.body` 却没有设 `method`，浏览器按 Fetch 规范拒绝 `GET + body`，登录因此稳定失败并落到 `catch` 显示 "Invalid credentials"。这条不在第 2 轮的 6 修清单里，但 T08 重写请求层时正落在同一行，且不修就无法完成手工验收第 1 步。处理：`json` 请求默认 `method: "POST"`（调用方显式给 PATCH/DELETE 的不受影响），单独一个 `fix(web)` commit，不算进 11 个 ticket 的映射。附带教训：jsdom 桩 fetch 不校验 method/body，这类缺陷只有真实浏览器会报。
