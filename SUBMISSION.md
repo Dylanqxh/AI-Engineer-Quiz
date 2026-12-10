@@ -1,5 +1,22 @@
 # 交付说明
 
+## 0. 交付信息
+
+| 项 | 值 |
+|---|---|
+| Fork | https://github.com/Dylanqxh/AI-Engineer-Quiz |
+| 分支 | `feature/composite-filter-export` |
+| 最终 commit SHA | 该分支远端 HEAD：`git rev-parse origin/feature/composite-filter-export` |
+
+本文件随分支最后一个 commit 一起提交，一个 commit 无法写进自己的哈希，所以最终 SHA 以远端分支 HEAD 为准（推送后即固定）。拉取方式：
+
+```bash
+git clone git@github.com:Dylanqxh/AI-Engineer-Quiz.git
+cd AI-Engineer-Quiz && git checkout feature/composite-filter-export
+```
+
+---
+
 Keepstack（FastAPI + SQLite/FTS5 + 原生 JS）在原有 DAM 之上补齐"检索 → 分页浏览 → 导出清单"这条链路。
 范围与验收口径见 [docs/quiz/SPEC.md](docs/quiz/SPEC.md)，任务拆分见 [docs/quiz/TICKETS.md](docs/quiz/TICKETS.md)，取舍过程见 [docs/quiz/DECISIONS.md](docs/quiz/DECISIONS.md)。
 
@@ -138,7 +155,7 @@ empty state                            : 0 结果时只有「No assets match the
 - `status` 参数仍可由客户端指定（既有契约），导出端点则强制 `active`。
 - 语义搜索入口已从 UI 移除，后端保留但不适配筛选条件。
 - 导出无进度条、无断点续传、不落盘；不做跨请求快照。
-- 本轮（T07–T11 与附带修复，共 10 个 commit）提交在本地 `feature/composite-filter-export` 分支，尚未 push；T01–T06 已在 `origin/feature/composite-filter-export` 上。`origin/main` 未合并（按题面由需求方决定）。核对命令：`git rev-list --count origin/feature/composite-filter-export..HEAD`。
+- 本轮（T07–T11 与附带修复，共 11 个 commit）已推送至 `origin/feature/composite-filter-export`；T01–T06 此前已在该分支上。`origin/main` 未合并（按题面由需求方决定）。核对命令：`git rev-list --count origin/feature/composite-filter-export..HEAD`（应为 0）。
 - 第 2 轮定下的 7–11 项未修，见 §6。
 
 ---
